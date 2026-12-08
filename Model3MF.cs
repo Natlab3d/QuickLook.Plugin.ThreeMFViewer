@@ -108,6 +108,9 @@ namespace QuickLook.Plugin.ThreeMFViewer
     internal class ThreeMFScene
     {
         private const int MaxTrisPerFile = 1_500_000;  // rendered triangles cap per mesh file
+        private const long MaxMetadataBytes = 16L * 1024 * 1024;
+        private const long MaxModelBytes = 512L * 1024 * 1024;
+        private const long MaxImageBytes = 20L * 1024 * 1024;
 
         public LoadProgress Progress = new LoadProgress();
         public List<ScenePart> Parts = new List<ScenePart>();
@@ -139,6 +142,12 @@ namespace QuickLook.Plugin.ThreeMFViewer
 
                 var mainDoc = LoadEntryXml(mainEntry);
 
+                // Colour precedence: Bambu's own palette (read above) wins, then
+                // standard 3MF colour resources, then PrusaSlicer's project config.
+                scene.ReadStandardColours(mainDoc);
+                if (scene.FilamentColours.Length == 0)
+                    ReadPrusaColours(zip, scene);
+
                 // friendly title / designer for the window title bar
                 foreach (var md in mainDoc.Descendants().Where(e => e.Name.LocalName == "metadata"))
                 {
@@ -151,11 +160,15 @@ namespace QuickLook.Plugin.ThreeMFViewer
                 var items = new List<BuildItem>();
                 foreach (var build in mainDoc.Descendants().Where(e => e.Name.LocalName == "build"))
                     foreach (var item in build.Elements().Where(el => el.Name.LocalName == "item"))
+                    {
+                        if (!int.TryParse(item.Attribute("objectid")?.Value, out var itemObjectId))
+                            continue;
                         items.Add(new BuildItem
                         {
-                            ObjId = int.Parse(item.Attribute("objectid").Value),
+                            ObjId = itemObjectId,
                             Mat = ParseMatrix(item.Attribute("transform")?.Value ?? "1 0 0 0 1 0 0 0 1 0 0 0"),
                         });
+                    }
 
                 foreach (var item in items)
                     AddObject(mainDoc, cache, zip, item.ObjId, item.Mat, scene);
@@ -200,7 +213,7 @@ namespace QuickLook.Plugin.ThreeMFViewer
                 if (entry == null || entry.Length == 0 || entry.Length > 20 * 1024 * 1024)
                     continue;
 
-                using (var input = entry.Open())
+                using (var input = new CappedStream(entry.Open(), MaxImageBytes))
                 using (var output = new MemoryStream())
                 {
                     input.CopyTo(output);
@@ -216,7 +229,7 @@ namespace QuickLook.Plugin.ThreeMFViewer
             var ps = zip.GetEntry("Metadata/project_settings.config");
             if (ps != null)
             {
-                var text = ReadEntry(ps);
+                var text = ReadEntry(ps, MaxMetadataBytes);
                 var m = Regex.Match(text, @"""filament_colour""\s*:\s*\[(?<c>[^\]]*)\]");
                 if (m.Success)
                     scene.FilamentColours = m.Groups["c"].Value.Split(',')
@@ -228,15 +241,16 @@ namespace QuickLook.Plugin.ThreeMFViewer
             var ms = zip.GetEntry("Metadata/model_settings.config");
             if (ms != null)
             {
-                var text = ReadEntry(ms);
+                var text = ReadEntry(ms, MaxMetadataBytes);
 
                 var rx = new Regex(@"<object id=""(?<id>\d+)""(?si).*?(?=<object id=""|</config|</plate)");
                 foreach (Match om in rx.Matches(text))
                 {
                     var me = Regex.Match(om.Value, @"key=""extruder"" value=""(?<n>\d+)""");
-                    if (me.Success)
-                        scene._extruderByObject[int.Parse(om.Groups["id"].Value)] =
-                            int.Parse(me.Groups["n"].Value);
+                    if (me.Success &&
+                        int.TryParse(om.Groups["id"].Value, out var extruderObjectId) &&
+                        int.TryParse(me.Groups["n"].Value, out var extruderValue))
+                        scene._extruderByObject[extruderObjectId] = extruderValue;
                 }
 
                 // Bambu stores overrides for individual components as <part id="...">
@@ -286,9 +300,120 @@ namespace QuickLook.Plugin.ThreeMFViewer
                     plateIndex++;
                     var rxObj = new Regex(@"key=""object_id"" value=""(?<id>\d+)""");
                     foreach (Match om2 in rxObj.Matches(pm.Value))
-                        scene._plateByObject[int.Parse(om2.Groups["id"].Value)] = plateIndex;
+                        if (int.TryParse(om2.Groups["id"].Value, out var plateObjectId))
+                            scene._plateByObject[plateObjectId] = plateIndex;
                 }
             }
+        }
+
+        // ---- standard 3MF colour (core + materials extension) ----
+        // Colours are indexed per resource (pid -> start) and referenced from
+        // objects, components and triangles with pid/p1. Only used when Bambu's
+        // own palette is absent, so Bambu files keep behaving exactly as before.
+        private readonly Dictionary<int, ColourResource> _colourResources =
+            new Dictionary<int, ColourResource>();
+
+        private const string DefaultColour = "#B0B0B0";
+
+        private void ReadStandardColours(XDocument doc)
+        {
+            if (FilamentColours.Length > 0) return;
+
+            var colours = new List<string>();
+            foreach (var res in doc.Descendants().Where(e => e.Name.LocalName == "basematerials" ||
+                                                              e.Name.LocalName == "colorgroup"))
+            {
+                if (!int.TryParse(res.Attribute("id")?.Value, out var resourceId))
+                    continue;
+                if (_colourResources.ContainsKey(resourceId))
+                    continue;
+
+                var start = colours.Count;
+                foreach (var child in res.Elements())
+                {
+                    string hex;
+                    if (child.Name.LocalName == "base")
+                        hex = NormaliseColour(child.Attribute("displaycolor")?.Value);
+                    else if (child.Name.LocalName == "color")
+                        hex = NormaliseColour(child.Attribute("color")?.Value);
+                    else
+                        continue;
+                    colours.Add(hex ?? DefaultColour);
+                }
+
+                var count = colours.Count - start;
+                if (count > 0)
+                    _colourResources[resourceId] = new ColourResource { Start = start, Count = count };
+            }
+
+            if (colours.Count > 0)
+                FilamentColours = colours.ToArray();
+        }
+
+        // Bambu keeps its palette in project_settings.config; a PrusaSlicer project
+        // only has one in Slic3r_PE.config, written as "key = value" (defaults are
+        // commented out, so strip a leading ';' to get the effective value).
+        private static void ReadPrusaColours(ZipArchive zip, ThreeMFScene scene)
+        {
+            var entry = zip.GetEntry("Metadata/Slic3r_PE.config");
+            if (entry == null) return;
+
+            string value = null;
+            foreach (var raw in ReadEntry(entry, MaxMetadataBytes).Split('\n'))
+            {
+                var line = raw.Trim();
+                if (line.StartsWith(";", StringComparison.Ordinal))
+                    line = line.Substring(1).Trim();
+                if (!line.StartsWith("filament_colour", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                var equals = line.IndexOf('=');
+                if (equals >= 0)
+                    value = line.Substring(equals + 1).Trim();
+            }
+
+            if (string.IsNullOrEmpty(value)) return;
+            var colours = value.Split(';')
+                .Select(part => NormaliseColour(part.Trim()))
+                .Where(hex => hex != null)
+                .ToArray();
+            if (colours.Length > 0)
+                scene.FilamentColours = colours;
+        }
+
+        // Resolve pid/p1 on an object, component or triangle to a 1-based palette
+        // index, or return fallback when the element does not reference a colour.
+        private int ColourFromElement(XElement element, int fallback)
+        {
+            if (_colourResources.Count == 0 || element == null) return fallback;
+            if (!int.TryParse(element.Attribute("pid")?.Value, out var resourceId)) return fallback;
+            var index = int.TryParse(element.Attribute("p1")?.Value, out var p1) ? p1 : 0;
+            var colour = ResolveStandardColour(resourceId, index);
+            return colour != 0 ? colour : fallback;
+        }
+
+        private int ResolveStandardColour(int resourceId, int index)
+        {
+            if (!_colourResources.TryGetValue(resourceId, out var resource)) return 0;
+            if (index < 0 || index >= resource.Count) return 0;
+            return resource.Start + index + 1;
+        }
+
+        private static string NormaliseColour(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return null;
+            var hex = value.Trim();
+            if (hex.Length != 7 && hex.Length != 9) return null;
+            if (!hex.StartsWith("#", StringComparison.Ordinal)) return null;
+            // 3MF writes #RRGGBBAA; WPF expects #AARRGGBB.
+            return hex.Length == 9
+                ? "#" + hex.Substring(7, 2) + hex.Substring(1, 6)
+                : hex;
+        }
+
+        private struct ColourResource
+        {
+            public int Start;
+            public int Count;
         }
 
         internal readonly Dictionary<int, int> _extruderByObject = new Dictionary<int, int>();
@@ -387,7 +512,10 @@ namespace QuickLook.Plugin.ThreeMFViewer
                 .FirstOrDefault(o => int.TryParse(o.Attribute("id")?.Value, out var i) && i == objId);
             if (objEl == null) return;
 
-            var fil = scene._extruderByObject.TryGetValue(objId, out var n) ? Math.Max(1, n) : 1;
+            var objectColour = scene.ColourFromElement(objEl, 0);
+            var fil = objectColour != 0
+                ? objectColour
+                : (scene._extruderByObject.TryGetValue(objId, out var n) ? Math.Max(1, n) : 1);
             var plate = scene._plateByObject.TryGetValue(objId, out var pl) ? pl : 0;
 
             var comps = objEl.Elements().FirstOrDefault(e => e.Name.LocalName == "components");
@@ -395,7 +523,8 @@ namespace QuickLook.Plugin.ThreeMFViewer
             {
                 foreach (var comp in comps.Elements().Where(e => e.Name.LocalName == "component"))
                 {
-                    var localId = int.Parse(comp.Attribute("objectid").Value);
+                    if (!int.TryParse(comp.Attribute("objectid")?.Value, out var localId))
+                        continue;
                     // Negative volumes and modifiers affect slicing but are not
                     // visible printable geometry, so omit them from the preview.
                     if (scene._nonModelParts.Contains(PartKey(objId, localId)))
@@ -406,7 +535,7 @@ namespace QuickLook.Plugin.ThreeMFViewer
                     var compMat = ParseMatrix(comp.Attribute("transform")?.Value ?? "1 0 0 0 1 0 0 0 1 0 0 0") * mat;
                     var partFilament = scene._extruderByPart.TryGetValue(PartKey(objId, localId), out var partExtruder)
                         ? partExtruder
-                        : fil;
+                        : scene.ColourFromElement(comp, fil);
 
                     if (path == null)
                     {
@@ -590,10 +719,11 @@ namespace QuickLook.Plugin.ThreeMFViewer
                         ?? zip.Entries.FirstOrDefault(e => e.FullName.Equals(entryName, StringComparison.OrdinalIgnoreCase));
             if (entry == null) return res;
 
-            using (var stream = entry.Open())
+            using (var stream = new CappedStream(entry.Open(), MaxModelBytes))
             using (var reader = XmlReader.Create(stream, new XmlReaderSettings
             {
-                DtdProcessing = DtdProcessing.Ignore,
+                DtdProcessing = DtdProcessing.Prohibit,
+                XmlResolver = null,
                 IgnoreComments = true,
                 IgnoreWhitespace = true,
             }))
@@ -669,7 +799,7 @@ namespace QuickLook.Plugin.ThreeMFViewer
                         (int)Double(AttributeValue(t, "v1")),
                         (int)Double(AttributeValue(t, "v2")),
                         (int)Double(AttributeValue(t, "v3")),
-                        PaintAttribute(t), fallbackFilament, scene.FilamentColours.Length);
+                        PaintAttribute(t), scene.ColourFromElement(t, fallbackFilament), scene.FilamentColours.Length);
             meshSet.DropLookup();
             return meshSet;
         }
@@ -923,16 +1053,27 @@ namespace QuickLook.Plugin.ThreeMFViewer
 
         private static XDocument LoadEntryXml(ZipArchiveEntry entry)
         {
-            using (var s = entry.Open())
+            using (var s = new CappedStream(entry.Open(), MaxModelBytes))
             {
-                try { return XDocument.Load(s, LoadOptions.None); }
+                try
+                {
+                    using (var reader = XmlReader.Create(s, new XmlReaderSettings
+                    {
+                        DtdProcessing = DtdProcessing.Prohibit,
+                        XmlResolver = null,
+                        IgnoreComments = true,
+                    }))
+                        return XDocument.Load(reader, LoadOptions.None);
+                }
+                catch (InvalidDataException) { throw; }
                 catch { return new XDocument(new XElement("model")); }
             }
         }
 
-        private static string ReadEntry(ZipArchiveEntry entry)
+        private static string ReadEntry(ZipArchiveEntry entry, long limit)
         {
-            using (var r = new StreamReader(entry.Open()))
+            using (var s = new CappedStream(entry.Open(), limit))
+            using (var r = new StreamReader(s))
                 return r.ReadToEnd();
         }
 
@@ -956,6 +1097,62 @@ namespace QuickLook.Plugin.ThreeMFViewer
         {
             public int ObjId;
             public Matrix3D Mat;
+        }
+
+        // Zip entry sizes come from the archive's own directory and can lie. Cap
+        // what we read so a crafted package cannot make the preview allocate
+        // without bound (decompression bomb).
+        private sealed class CappedStream : Stream
+        {
+            private readonly Stream _inner;
+            private readonly long _limit;
+            private long _read;
+
+            public CappedStream(Stream inner, long limit)
+            {
+                _inner = inner;
+                _limit = limit;
+            }
+
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                var remaining = _limit - _read;
+                if (remaining <= 0)
+                    throw new InvalidDataException("ZIP entry exceeds the safe size limit.");
+                var read = _inner.Read(buffer, offset, (int)Math.Min(count, remaining));
+                _read += read;
+                return read;
+            }
+
+            public override int ReadByte()
+            {
+                if (_read >= _limit)
+                    throw new InvalidDataException("ZIP entry exceeds the safe size limit.");
+                var b = _inner.ReadByte();
+                if (b >= 0) _read++;
+                return b;
+            }
+
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => false;
+            public override long Length => throw new NotSupportedException();
+            public override long Position
+            {
+                get => _read;
+                set => throw new NotSupportedException();
+            }
+
+            public override void Flush() { }
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing) _inner.Dispose();
+                base.Dispose(disposing);
+            }
         }
     }
 }
