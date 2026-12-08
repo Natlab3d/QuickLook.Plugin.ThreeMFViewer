@@ -268,6 +268,13 @@ namespace QuickLook.Plugin.ThreeMFViewer
                     scene.FilamentColours = m.Groups["c"].Value.Split(',')
                         .Select(s => s.Trim().Trim('"'))
                         .Where(s => s.Length > 0)
+                        // Bambu writes #RRGGBBAA; WPF needs #AARRGGBB. Its
+                        // "#00000000" entry means "unused", so show it opaque
+                        // rather than rendering invisible geometry.
+                        .Select(s => NormaliseColour(s) ?? s)
+                        .Select(s => s.Length == 9 && s.StartsWith("#00", StringComparison.Ordinal)
+                            ? "#FF" + s.Substring(3)
+                            : s)
                         .ToArray();
             }
 
@@ -1143,6 +1150,34 @@ namespace QuickLook.Plugin.ThreeMFViewer
             string hex = FilamentBrushHex(n);
             try { return hex != null && hex.Length > 0 ? new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex)) : Brushes.Silver; }
             catch { return Brushes.Silver; }
+        }
+
+        // A true #000000 surface reflects no light, so diffuse-only shading turns
+        // it into a flat silhouette. Near-black filaments get a small lift towards
+        // grey plus a soft highlight so faces and inner walls stay readable.
+        // Brighter colours are returned unchanged, so existing previews keep
+        // rendering exactly as before.
+        public Material FilamentMaterial(int n)
+        {
+            var brush = FilamentBrush(n) as SolidColorBrush;
+            var colour = brush != null ? brush.Color : Colors.Silver;
+
+            var luminance = (0.2126 * colour.R + 0.7152 * colour.G + 0.0722 * colour.B) / 255.0;
+            const double darkLimit = 0.16;
+            if (luminance >= darkLimit)
+                return new DiffuseMaterial(new SolidColorBrush(colour));
+
+            var strength = 1.0 - luminance / darkLimit;
+            var lift = 0.18 * strength;
+            var lifted = Color.FromRgb(
+                (byte)Math.Round(colour.R + (255 - colour.R) * lift),
+                (byte)Math.Round(colour.G + (255 - colour.G) * lift),
+                (byte)Math.Round(colour.B + (255 - colour.B) * lift));
+
+            var group = new MaterialGroup();
+            group.Children.Add(new DiffuseMaterial(new SolidColorBrush(lifted)));
+            group.Children.Add(new SpecularMaterial(new SolidColorBrush(Color.FromRgb(120, 120, 120)), 24));
+            return group;
         }
 
         private sealed class BuildItem

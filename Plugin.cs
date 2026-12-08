@@ -381,8 +381,8 @@ namespace QuickLook.Plugin.ThreeMFViewer
                         var model = new GeometryModel3D
                         {
                             Geometry = part.Mesh,
-                            Material = new DiffuseMaterial(scene.FilamentBrush(part.Filament)),
-                            BackMaterial = new DiffuseMaterial(scene.FilamentBrush(part.Filament)),
+                            Material = scene.FilamentMaterial(part.Filament),
+                            BackMaterial = scene.FilamentMaterial(part.Filament),
                             Transform = new MatrixTransform3D(part.Transform),
                         };
                         var vis = new ModelVisual3D { Content = model };
