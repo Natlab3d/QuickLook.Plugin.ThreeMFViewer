@@ -8,6 +8,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Media;
 using System.Windows.Media.Media3D;
@@ -117,13 +118,15 @@ namespace QuickLook.Plugin.ThreeMFViewer
         public int PartCount;
         public string[] FilamentColours = Array.Empty<string>();
         public byte[] EmbeddedThumbnail;
+        public int[] PlateNumbers = Array.Empty<int>();
+        public readonly Dictionary<int, byte[]> PlateThumbnails = new Dictionary<int, byte[]>();
         public string Title, Designer;
         public bool Simplified;
         public readonly List<string> DebugLog = new List<string>();
         public Point3D Center = new Point3D();   // bounding centre after layout
         public double Radius = 1;                // bounding radius after layout
 
-        public static ThreeMFScene Load(string path, LoadProgress progress = null)
+        public static ThreeMFScene Load(string path, LoadProgress progress = null, CancellationToken token = default)
         {
             var scene = new ThreeMFScene();
             if (progress != null) scene.Progress = progress;
@@ -140,7 +143,9 @@ namespace QuickLook.Plugin.ThreeMFViewer
 
                 var cache = new Dictionary<string, Dictionary<int, MeshSet>>();
 
+                token.ThrowIfCancellationRequested();
                 var mainDoc = LoadEntryXml(mainEntry);
+                token.ThrowIfCancellationRequested();
 
                 // Colour precedence: Bambu's own palette (read above) wins, then
                 // standard 3MF colour resources, then PrusaSlicer's project config.
@@ -171,9 +176,16 @@ namespace QuickLook.Plugin.ThreeMFViewer
                     }
 
                 foreach (var item in items)
-                    AddObject(mainDoc, cache, zip, item.ObjId, item.Mat, scene);
+                {
+                    token.ThrowIfCancellationRequested();
+                    AddObject(mainDoc, cache, zip, item.ObjId, item.Mat, scene, token);
+                }
 
                 LayoutClusters(scene);
+
+                scene.PlateNumbers = scene.Parts.Select(p => p.Plate)
+                    .Where(plate => plate > 0).Distinct().OrderBy(plate => plate).ToArray();
+                ReadPlateThumbnails(zip, scene);
 
                 var bounds = BoundsOf(scene.Parts);
                 scene.Center = new Point3D((bounds.MinX + bounds.MaxX) / 2,
@@ -222,6 +234,27 @@ namespace QuickLook.Plugin.ThreeMFViewer
             }
 
             return null;
+        }
+
+        // Bambu stores one preview per plate; standard 3MF does not. Missing
+        // plates simply fall back to the embedded thumbnail in the UI.
+        private static void ReadPlateThumbnails(ZipArchive zip, ThreeMFScene scene)
+        {
+            foreach (var plate in scene.PlateNumbers)
+            {
+                var name = "Metadata/plate_" + plate + ".png";
+                var entry = zip.Entries.FirstOrDefault(e =>
+                    string.Equals(e.FullName.TrimStart('/'), name, StringComparison.OrdinalIgnoreCase));
+                if (entry == null || entry.Length == 0 || entry.Length > MaxImageBytes)
+                    continue;
+
+                using (var input = new CappedStream(entry.Open(), MaxImageBytes))
+                using (var output = new MemoryStream())
+                {
+                    input.CopyTo(output);
+                    scene.PlateThumbnails[plate] = output.ToArray();
+                }
+            }
         }
 
         private static void ReadBambuMetadata(ZipArchive zip, ThreeMFScene scene)
@@ -503,7 +536,7 @@ namespace QuickLook.Plugin.ThreeMFViewer
 
         private static void AddObject(XDocument mainDoc,
             Dictionary<string, Dictionary<int, MeshSet>> cache,
-            ZipArchive zip, int objId, Matrix3D mat, ThreeMFScene scene)
+            ZipArchive zip, int objId, Matrix3D mat, ThreeMFScene scene, CancellationToken token)
         {
             if (scene._nonModelObjects.Contains(objId))
                 return;
@@ -511,6 +544,8 @@ namespace QuickLook.Plugin.ThreeMFViewer
             var objEl = mainDoc.Descendants().Where(e => e.Name.LocalName == "object")
                 .FirstOrDefault(o => int.TryParse(o.Attribute("id")?.Value, out var i) && i == objId);
             if (objEl == null) return;
+
+            token.ThrowIfCancellationRequested();
 
             var objectColour = scene.ColourFromElement(objEl, 0);
             var fil = objectColour != 0
@@ -542,28 +577,28 @@ namespace QuickLook.Plugin.ThreeMFViewer
                         // same-file reference (valid 3MF, rare in Bambu exports)
                         var subObj = mainDoc.Descendants().Where(e => e.Name.LocalName == "object")
                             .FirstOrDefault(o => int.TryParse(o.Attribute("id")?.Value, out var i) && i == localId);
-                        var inline = subObj == null ? null : ReadMeshInline(subObj, partFilament, scene);
-                        AddMeshSet(scene, inline, compMat, partFilament, plate);
+                        var inline = subObj == null ? null : ReadMeshInline(subObj, partFilament, scene, token);
+                        AddMeshSet(scene, inline, compMat, partFilament, plate, token);
                         continue;
                     }
 
                     if (!cache.TryGetValue(path, out var fileMeshes))
-                        cache[path] = fileMeshes = LoadMeshFile(zip, path, scene);
+                        cache[path] = fileMeshes = LoadMeshFile(zip, path, scene, token);
 
                     scene.DebugLog.Add($"comp path={path} localId={localId} fileMeshes=[{(string.Join(",", fileMeshes.Keys))}] found={fileMeshes.ContainsKey(localId)}");
 
                     if (fileMeshes.TryGetValue(localId, out var meshSet) && meshSet != null)
-                        AddMeshSet(scene, meshSet, compMat, partFilament, plate);
+                        AddMeshSet(scene, meshSet, compMat, partFilament, plate, token);
                 }
             }
             else
             {
-                var inline = ReadMeshInline(objEl, fil, scene);
-                AddMeshSet(scene, inline, mat, fil, plate);
+                var inline = ReadMeshInline(objEl, fil, scene, token);
+                AddMeshSet(scene, inline, mat, fil, plate, token);
             }
         }
 
-        private static void AddMeshSet(ThreeMFScene scene, MeshSet meshSet, Matrix3D transform, int fallbackFilament, int plate)
+        private static void AddMeshSet(ThreeMFScene scene, MeshSet meshSet, Matrix3D transform, int fallbackFilament, int plate, CancellationToken token)
         {
             if (meshSet == null)
                 return;
@@ -572,8 +607,10 @@ namespace QuickLook.Plugin.ThreeMFViewer
             {
                 meshSet.DropLookup();
                 scene.Progress.Phase = "Simplifying and shading";
-                ReduceMeshSet(meshSet, MaxTrisPerFile, scene);
-                Parallel.ForEach(meshSet.Buffers.Values.ToList(), AddCreaseAwareNormals);
+                ReduceMeshSet(meshSet, MaxTrisPerFile, scene, token);
+                token.ThrowIfCancellationRequested();
+                var parallel = new ParallelOptions { CancellationToken = token };
+                Parallel.ForEach(meshSet.Buffers.Values.ToList(), parallel, AddCreaseAwareNormals);
                 foreach (var pair in meshSet.Buffers)
                 {
                     var mesh = pair.Value.ToMesh();
@@ -612,7 +649,7 @@ namespace QuickLook.Plugin.ThreeMFViewer
         // If a mesh exceeds the preview budget, merge nearby vertices and keep
         // every surviving local face. Sparse every-Nth-face sampling creates
         // disconnected shards and long spikes.
-        private static void ReduceMeshSet(MeshSet meshSet, int triangleLimit, ThreeMFScene scene)
+        private static void ReduceMeshSet(MeshSet meshSet, int triangleLimit, ThreeMFScene scene, CancellationToken token)
         {
             var totalTriangles = meshSet.Buffers.Values.Sum(m => m.TriangleIndices.Count / 3);
             if (totalTriangles <= triangleLimit) return;
@@ -637,7 +674,8 @@ namespace QuickLook.Plugin.ThreeMFViewer
                 var keys = meshSet.Buffers.Keys.ToList();
                 var clustered = new MeshBuffer[keys.Count];
                 var cells = BuildCells(meshSet, size, minX, minY, minZ);
-                Parallel.For(0, keys.Count, k => clustered[k] = ClusterVertices(meshSet.Buffers[keys[k]], size, minX, minY, minZ, cells));
+                Parallel.For(0, keys.Count, new ParallelOptions { CancellationToken = token },
+                    k => clustered[k] = ClusterVertices(meshSet.Buffers[keys[k]], size, minX, minY, minZ, cells));
                 for (var k = 0; k < keys.Count; k++)
                     meshSet.Buffers[keys[k]] = clustered[k];
                 totalTriangles = meshSet.Buffers.Values.Sum(m => m.TriangleIndices.Count / 3);
@@ -710,7 +748,7 @@ namespace QuickLook.Plugin.ThreeMFViewer
             return result;
         }
 
-        private static Dictionary<int, MeshSet> LoadMeshFile(ZipArchive zip, string path, ThreeMFScene scene)
+        private static Dictionary<int, MeshSet> LoadMeshFile(ZipArchive zip, string path, ThreeMFScene scene, CancellationToken token)
         {
             scene.Progress.Phase = "Reading file";
             var res = new Dictionary<int, MeshSet>();
@@ -719,21 +757,25 @@ namespace QuickLook.Plugin.ThreeMFViewer
                         ?? zip.Entries.FirstOrDefault(e => e.FullName.Equals(entryName, StringComparison.OrdinalIgnoreCase));
             if (entry == null) return res;
 
-            using (var stream = new CappedStream(entry.Open(), MaxModelBytes))
+            using (var stream = entry.Open())
             using (var reader = XmlReader.Create(stream, new XmlReaderSettings
             {
                 DtdProcessing = DtdProcessing.Prohibit,
                 XmlResolver = null,
                 IgnoreComments = true,
                 IgnoreWhitespace = true,
+                MaxCharactersInDocument = MaxModelBytes,
             }))
             {
                 int currentObjectId = -1;
                 MeshSet meshSet = null;
                 var positions = new List<Point3D>();
 
+                var readCount = 0;
                 while (reader.Read())
                 {
+                    if ((++readCount & 0x3FF) == 0)
+                        token.ThrowIfCancellationRequested();
                     // save a completed mesh when its </mesh> arrives
                     if (reader.NodeType == XmlNodeType.EndElement && reader.LocalName == "mesh" && meshSet != null)
                     {
@@ -780,7 +822,7 @@ namespace QuickLook.Plugin.ThreeMFViewer
             return res;
         }
 
-        private static MeshSet ReadMeshInline(XElement objEl, int fallbackFilament, ThreeMFScene scene)
+        private static MeshSet ReadMeshInline(XElement objEl, int fallbackFilament, ThreeMFScene scene, CancellationToken token)
         {
             var meshEl = objEl.Elements().FirstOrDefault(e => e.Name.LocalName == "mesh");
             if (meshEl == null) return null;
@@ -794,12 +836,19 @@ namespace QuickLook.Plugin.ThreeMFViewer
 
             var tris = meshEl.Elements().FirstOrDefault(e => e.Name.LocalName == "triangles");
             if (tris != null)
+            {
+                var readCount = 0;
                 foreach (var t in tris.Elements().Where(e => e.Name.LocalName == "triangle"))
+                {
+                    if ((++readCount & 0x3FF) == 0)
+                        token.ThrowIfCancellationRequested();
                     AddTriangle(meshSet, positions,
                         (int)Double(AttributeValue(t, "v1")),
                         (int)Double(AttributeValue(t, "v2")),
                         (int)Double(AttributeValue(t, "v3")),
                         PaintAttribute(t), scene.ColourFromElement(t, fallbackFilament), scene.FilamentColours.Length);
+                }
+            }
             meshSet.DropLookup();
             return meshSet;
         }
@@ -1053,7 +1102,7 @@ namespace QuickLook.Plugin.ThreeMFViewer
 
         private static XDocument LoadEntryXml(ZipArchiveEntry entry)
         {
-            using (var s = new CappedStream(entry.Open(), MaxModelBytes))
+            using (var s = entry.Open())
             {
                 try
                 {
@@ -1062,6 +1111,9 @@ namespace QuickLook.Plugin.ThreeMFViewer
                         DtdProcessing = DtdProcessing.Prohibit,
                         XmlResolver = null,
                         IgnoreComments = true,
+                        // XML size guard enforced by the reader itself; a byte-capping
+                        // stream wrapper measurably slows the parse of large models.
+                        MaxCharactersInDocument = MaxModelBytes,
                     }))
                         return XDocument.Load(reader, LoadOptions.None);
                 }

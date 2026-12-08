@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Windows;
@@ -18,6 +19,7 @@ namespace QuickLook.Plugin.ThreeMFViewer
     public class Plugin : IViewer
     {
         private int _viewGeneration;
+        private CancellationTokenSource _loadCts;
 
         // QuickLook's own working set before our preview started, so a big preview is
         // trimmed back to what this machine normally uses, not to a fixed number.
@@ -213,6 +215,11 @@ namespace QuickLook.Plugin.ThreeMFViewer
         public void View(string path, ContextObject context)
         {
             var generation = Interlocked.Increment(ref _viewGeneration);
+            // Abandon any load still running for the previous preview.
+            _loadCts?.Cancel();
+            var loadCts = new CancellationTokenSource();
+            _loadCts = loadCts;
+            var token = loadCts.Token;
             var dispatcher = Application.Current.Dispatcher;
             if (!_previewOpen) // otherwise a previous preview of ours is still being cleaned up
             {
@@ -256,16 +263,18 @@ namespace QuickLook.Plugin.ThreeMFViewer
                 timer.Start();
             }));
 
-            Task.Run(() => ThreeMFScene.Load(path, progress)).ContinueWith(task =>
+            Task.Run(() => ThreeMFScene.Load(path, progress, token), token).ContinueWith(task =>
             {
                 dispatcher.BeginInvoke(new Action(() =>
                 {
                     timer.Stop();
                     // A newer preview may have replaced this one while loading.
                     if (generation != Volatile.Read(ref _viewGeneration)) return;
+                    if (task.IsCanceled) return;
                     if (task.IsFaulted)
                     {
                         var error = task.Exception?.GetBaseException() ?? new Exception("Unknown load error.");
+                        if (error is OperationCanceledException) return;
                         Trap("VIEW EXCEPTION: " + Scrub(error.ToString(), path));
                         context.ViewerContent = new TextBlock
                         {
@@ -364,6 +373,9 @@ namespace QuickLook.Plugin.ThreeMFViewer
                     var lights = new DefaultLights();
                     viewport.Children.Add(lights);
 
+                    // One visual per part, tagged with its plate, so switching a
+                    // plate only adds/removes visuals and reuses the geometry.
+                    var partVisuals = new List<KeyValuePair<int, ModelVisual3D>>();
                     foreach (var part in scene.Parts)
                     {
                         var model = new GeometryModel3D
@@ -374,6 +386,7 @@ namespace QuickLook.Plugin.ThreeMFViewer
                             Transform = new MatrixTransform3D(part.Transform),
                         };
                         var vis = new ModelVisual3D { Content = model };
+                        partVisuals.Add(new KeyValuePair<int, ModelVisual3D>(part.Plate, vis));
                         viewport.Children.Add(vis);
                     }
 
@@ -387,6 +400,19 @@ namespace QuickLook.Plugin.ThreeMFViewer
                     var preview = new Grid { ClipToBounds = true };
                     preview.Children.Add(viewport);
 
+                    var plateImages = new Dictionary<int, BitmapImage>();
+                    foreach (var pair in scene.PlateThumbnails)
+                    {
+                        try
+                        {
+                            plateImages[pair.Key] = DecodeThumbnail(pair.Value);
+                        }
+                        catch (Exception e)
+                        {
+                            Trap($"plate {pair.Key} thumbnail decode failed: {e.Message}");
+                        }
+                    }
+
                     BitmapImage thumbnail = null;
                     if (scene.EmbeddedThumbnail != null)
                     {
@@ -399,6 +425,10 @@ namespace QuickLook.Plugin.ThreeMFViewer
                             Trap("embedded thumbnail decode failed: " + e.Message);
                         }
                     }
+                    if (thumbnail == null && plateImages.Count > 0)
+                        thumbnail = plateImages.Values.First();
+
+                    Action<int> updateImage = null;
 
                     if (thumbnail != null)
                     {
@@ -434,6 +464,16 @@ namespace QuickLook.Plugin.ThreeMFViewer
                             Focusable = false,
                         };
                         bool showingImage = false;
+                        updateImage = plate =>
+                        {
+                            if (plate > 0 && plateImages.TryGetValue(plate, out var image))
+                                imageView.Source = image;
+                            else
+                                imageView.Source = thumbnail;
+                            toggleImage.Visibility = imageView.Source != null
+                                ? Visibility.Visible
+                                : Visibility.Collapsed;
+                        };
                         var controlHint = (Run)info.Inlines.LastInline;
                         toggleImage.Click += (s, e) =>
                         {
@@ -453,6 +493,88 @@ namespace QuickLook.Plugin.ThreeMFViewer
 
                         preview.Children.Add(imageView);
                         preview.Children.Add(toggleImage);
+                    }
+
+                    if (scene.PlateNumbers.Length > 1)
+                    {
+                        var bar = new StackPanel
+                        {
+                            Orientation = Orientation.Horizontal,
+                            Margin = new Thickness(12),
+                            HorizontalAlignment = HorizontalAlignment.Left,
+                            VerticalAlignment = VerticalAlignment.Top,
+                        };
+                        var pills = new List<Button>();
+
+                        Action<int> setActive = plate =>
+                        {
+                            foreach (var pill in pills)
+                            {
+                                var selected = (int)pill.Tag == plate;
+                                pill.Background = new SolidColorBrush(selected
+                                    ? Color.FromRgb(64, 104, 170)
+                                    : Color.FromArgb(220, 48, 48, 48));
+                                pill.BorderBrush = new SolidColorBrush(selected
+                                    ? Color.FromRgb(130, 170, 230)
+                                    : Color.FromRgb(110, 110, 110));
+                            }
+                        };
+
+                        Action<int> showPlate = plate =>
+                        {
+                            foreach (var entry in partVisuals)
+                            {
+                                var show = plate == 0 || entry.Key == plate;
+                                if (show)
+                                {
+                                    if (!viewport.Children.Contains(entry.Value))
+                                        viewport.Children.Add(entry.Value);
+                                }
+                                else
+                                {
+                                    viewport.Children.Remove(entry.Value);
+                                }
+                            }
+                            setActive(plate);
+                            if (updateImage != null) updateImage(plate);
+                            viewport.ZoomExtents(120);
+                        };
+
+                        Action<int, string> addPill = (plate, label) =>
+                        {
+                            var pill = new Button
+                            {
+                                Content = label,
+                                Tag = plate,
+                                Padding = new Thickness(9, 4, 9, 4),
+                                Margin = new Thickness(0, 0, 6, 0),
+                                Foreground = Brushes.White,
+                                BorderThickness = new Thickness(1),
+                                Focusable = false,
+                            };
+                            pill.Click += (s, e) => showPlate(plate);
+                            pills.Add(pill);
+                            bar.Children.Add(pill);
+                        };
+
+                        addPill(0, "All");
+                        foreach (var plate in scene.PlateNumbers)
+                            addPill(plate, plate.ToString());
+
+                        preview.Children.Add(bar);
+                        preview.Focusable = true;
+                        preview.KeyDown += (s, e) =>
+                        {
+                            if (e.Key < Key.D0 || e.Key > Key.D9) return;
+                            var plate = e.Key - Key.D0;
+                            if (plate == 0 || scene.PlateNumbers.Contains(plate))
+                            {
+                                showPlate(plate);
+                                e.Handled = true;
+                            }
+                        };
+                        preview.Loaded += (s, e) => preview.Focus();
+                        setActive(0);
                     }
 
                     var dock = new DockPanel();
@@ -498,6 +620,7 @@ namespace QuickLook.Plugin.ThreeMFViewer
         public void Cleanup()
         {
             var generation = Interlocked.Increment(ref _viewGeneration);
+            _loadCts?.Cancel();
             // Once QuickLook has dropped the preview, release its large lists and 3D
             // render data now; an idle process may not collect them for a long time.
             Task.Delay(1000).ContinueWith(_ =>

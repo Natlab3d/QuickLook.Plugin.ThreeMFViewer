@@ -1,8 +1,10 @@
 // Offline renderer: identical to the plugin's View() so we can validate the
 // 3MF parse + coloring without a QuickLook round-trip.
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -24,9 +26,30 @@ namespace QL3MFHarness
                 return 2;
             }
 
-            var scene = ThreeMFScene.Load(args[0]);
+            var scene = (ThreeMFScene)null;
+            var token = CancellationToken.None;
+            if (args.Length >= 3 && int.TryParse(args[2], out var cancelMs))
+            {
+                var cts = new CancellationTokenSource();
+                cts.CancelAfter(cancelMs);
+                token = cts.Token;
+            }
 
+            var stopwatch = Stopwatch.StartNew();
+            try
+            {
+                scene = ThreeMFScene.Load(args[0], null, token);
+            }
+            catch (OperationCanceledException)
+            {
+                Console.WriteLine($"CANCELLED after {stopwatch.ElapsedMilliseconds} ms");
+                return 0;
+            }
+            stopwatch.Stop();
+
+            Console.WriteLine($"Load ms : {stopwatch.ElapsedMilliseconds}");
             Console.WriteLine($"Title   : {scene.Title}  by {scene.Designer}");
+            Console.WriteLine($"Plates  : {(scene.PlateNumbers.Length == 0 ? "(none)" : string.Join(", ", scene.PlateNumbers))}  thumbs={scene.PlateThumbnails.Count}");
             Console.WriteLine($"Filaments: {(scene.FilamentColours.Length == 0 ? "(none)" : string.Join(", ", scene.FilamentColours))}");
             Console.WriteLine($"Parts   : {scene.PartCount}   Render meshes: {scene.Parts.Count}   Simplified: {scene.Simplified}");
             foreach (var d in scene.DebugLog)
@@ -37,7 +60,7 @@ namespace QL3MFHarness
 
             foreach (var part in scene.Parts)
                 Console.WriteLine(
-                    $"  part fil={part.Filament} ({scene.FilamentBrushHex(part.Filament)}) " +
+                    $"  part fil={part.Filament} ({scene.FilamentBrushHex(part.Filament)}) plate={part.Plate} " +
                     $"verts={part.Mesh.Positions.Count} tris={part.Mesh.TriangleIndices.Count / 3}");
 
             var ui = new System.Windows.Threading.DispatcherFrame();
