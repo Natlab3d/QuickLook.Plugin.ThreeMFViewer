@@ -144,41 +144,21 @@ namespace QuickLook.Plugin.ThreeMFViewer
                 var cache = new Dictionary<string, Dictionary<int, MeshSet>>();
 
                 token.ThrowIfCancellationRequested();
-                var mainDoc = LoadEntryXml(mainEntry);
+                // One streaming pass: metadata, build items, colour resources and
+                // inline geometry. A DOM of a 46 MB model costs ~1 s and ~10x the
+                // memory for the same result.
+                var model = ReadModelContents(zip, mainEntry, scene, token);
                 token.ThrowIfCancellationRequested();
 
-                // Colour precedence: Bambu's own palette (read above) wins, then
-                // standard 3MF colour resources, then PrusaSlicer's project config.
-                scene.ReadStandardColours(mainDoc);
+                scene.Title = model.Title;
+                scene.Designer = model.Designer;
                 if (scene.FilamentColours.Length == 0)
                     ReadPrusaColours(zip, scene);
 
-                // friendly title / designer for the window title bar
-                foreach (var md in mainDoc.Descendants().Where(e => e.Name.LocalName == "metadata"))
-                {
-                    var name = md.Attribute("name")?.Value;
-                    if (name == "Title") scene.Title = Clean(md.Value);
-                    else if (name == "Designer") scene.Designer = Clean(md.Value);
-                }
-
-                // collect build items: (object id, placement matrix)
-                var items = new List<BuildItem>();
-                foreach (var build in mainDoc.Descendants().Where(e => e.Name.LocalName == "build"))
-                    foreach (var item in build.Elements().Where(el => el.Name.LocalName == "item"))
-                    {
-                        if (!int.TryParse(item.Attribute("objectid")?.Value, out var itemObjectId))
-                            continue;
-                        items.Add(new BuildItem
-                        {
-                            ObjId = itemObjectId,
-                            Mat = ParseMatrix(item.Attribute("transform")?.Value ?? "1 0 0 0 1 0 0 0 1 0 0 0"),
-                        });
-                    }
-
-                foreach (var item in items)
+                foreach (var item in model.Items)
                 {
                     token.ThrowIfCancellationRequested();
-                    AddObject(mainDoc, cache, zip, item.ObjId, item.Mat, scene, token);
+                    AddObject(model, cache, zip, item.ObjId, item.Mat, scene, token);
                 }
 
                 LayoutClusters(scene);
@@ -195,7 +175,7 @@ namespace QuickLook.Plugin.ThreeMFViewer
                     Math.Max(Math.Max(bounds.MaxX - bounds.MinX, bounds.MaxY - bounds.MinY),
                              bounds.MaxZ - bounds.MinZ) / 2);
 
-                scene.DebugLog.Add($"build items: {items.Count}");
+                scene.DebugLog.Add($"build items: {model.Items.Count}");
             }
 
             // Free the temporary lists and lookups now, on this background thread,
@@ -355,18 +335,17 @@ namespace QuickLook.Plugin.ThreeMFViewer
 
         private const string DefaultColour = "#B0B0B0";
 
-        private void ReadStandardColours(XDocument doc)
+        // Called while streaming the model, before its objects are read, so the
+        // palette length is known when triangles are decoded.
+        private void ReadColourResource(XmlReader reader, List<string> colours)
         {
-            if (FilamentColours.Length > 0) return;
-
-            var colours = new List<string>();
-            foreach (var res in doc.Descendants().Where(e => e.Name.LocalName == "basematerials" ||
-                                                              e.Name.LocalName == "colorgroup"))
+            using (var sub = reader.ReadSubtree())
             {
+                var res = XElement.Load(sub);
                 if (!int.TryParse(res.Attribute("id")?.Value, out var resourceId))
-                    continue;
+                    return;
                 if (_colourResources.ContainsKey(resourceId))
-                    continue;
+                    return;
 
                 var start = colours.Count;
                 foreach (var child in res.Elements())
@@ -382,12 +361,11 @@ namespace QuickLook.Plugin.ThreeMFViewer
                 }
 
                 var count = colours.Count - start;
-                if (count > 0)
-                    _colourResources[resourceId] = new ColourResource { Start = start, Count = count };
-            }
-
-            if (colours.Count > 0)
+                if (count == 0)
+                    return;
+                _colourResources[resourceId] = new ColourResource { Start = start, Count = count };
                 FilamentColours = colours.ToArray();
+            }
         }
 
         // Bambu keeps its palette in project_settings.config; a PrusaSlicer project
@@ -422,11 +400,11 @@ namespace QuickLook.Plugin.ThreeMFViewer
 
         // Resolve pid/p1 on an object, component or triangle to a 1-based palette
         // index, or return fallback when the element does not reference a colour.
-        private int ColourFromElement(XElement element, int fallback)
+        private int ResolveColour(string pid, string p1, int fallback)
         {
-            if (_colourResources.Count == 0 || element == null) return fallback;
-            if (!int.TryParse(element.Attribute("pid")?.Value, out var resourceId)) return fallback;
-            var index = int.TryParse(element.Attribute("p1")?.Value, out var p1) ? p1 : 0;
+            if (_colourResources.Count == 0 || pid == null) return fallback;
+            if (!int.TryParse(pid, out var resourceId)) return fallback;
+            var index = int.TryParse(p1, out var p1Value) ? p1Value : 0;
             var colour = ResolveStandardColour(resourceId, index);
             return colour != 0 ? colour : fallback;
         }
@@ -541,67 +519,59 @@ namespace QuickLook.Plugin.ThreeMFViewer
             return b;
         }
 
-        private static void AddObject(XDocument mainDoc,
+        private static void AddObject(ModelDocument model,
             Dictionary<string, Dictionary<int, MeshSet>> cache,
             ZipArchive zip, int objId, Matrix3D mat, ThreeMFScene scene, CancellationToken token)
         {
             if (scene._nonModelObjects.Contains(objId))
                 return;
 
-            var objEl = mainDoc.Descendants().Where(e => e.Name.LocalName == "object")
-                .FirstOrDefault(o => int.TryParse(o.Attribute("id")?.Value, out var i) && i == objId);
-            if (objEl == null) return;
+            if (!model.Objects.TryGetValue(objId, out var obj))
+                return;
 
             token.ThrowIfCancellationRequested();
 
-            var objectColour = scene.ColourFromElement(objEl, 0);
-            var fil = objectColour != 0
-                ? objectColour
+            var fil = obj.Colour != 0
+                ? obj.Colour
                 : (scene._extruderByObject.TryGetValue(objId, out var n) ? Math.Max(1, n) : 1);
             var plate = scene._plateByObject.TryGetValue(objId, out var pl) ? pl : 0;
 
-            var comps = objEl.Elements().FirstOrDefault(e => e.Name.LocalName == "components");
-            if (comps != null)
+            if (obj.Components != null)
             {
-                foreach (var comp in comps.Elements().Where(e => e.Name.LocalName == "component"))
+                foreach (var comp in obj.Components)
                 {
-                    if (!int.TryParse(comp.Attribute("objectid")?.Value, out var localId))
-                        continue;
                     // Negative volumes and modifiers affect slicing but are not
                     // visible printable geometry, so omit them from the preview.
-                    if (scene._nonModelParts.Contains(PartKey(objId, localId)))
+                    if (scene._nonModelParts.Contains(PartKey(objId, comp.ObjectId)))
                         continue;
-                    var path = comp.Attributes().FirstOrDefault(a => a.Name.LocalName == "path")?.Value;
+
                     // WPF Matrix3D transforms row vectors: apply the component's local
                     // placement first, then the parent build-item placement.
-                    var compMat = ParseMatrix(comp.Attribute("transform")?.Value ?? "1 0 0 0 1 0 0 0 1 0 0 0") * mat;
-                    var partFilament = scene._extruderByPart.TryGetValue(PartKey(objId, localId), out var partExtruder)
+                    var compMat = comp.Transform * mat;
+                    var partFilament = scene._extruderByPart.TryGetValue(PartKey(objId, comp.ObjectId), out var partExtruder)
                         ? partExtruder
-                        : scene.ColourFromElement(comp, fil);
+                        : (comp.Colour != 0 ? comp.Colour : fil);
 
-                    if (path == null)
+                    if (comp.Path == null)
                     {
                         // same-file reference (valid 3MF, rare in Bambu exports)
-                        var subObj = mainDoc.Descendants().Where(e => e.Name.LocalName == "object")
-                            .FirstOrDefault(o => int.TryParse(o.Attribute("id")?.Value, out var i) && i == localId);
-                        var inline = subObj == null ? null : ReadMeshInline(subObj, partFilament, scene, token);
-                        AddMeshSet(scene, inline, compMat, partFilament, plate, token);
+                        model.Objects.TryGetValue(comp.ObjectId, out var subObj);
+                        AddMeshSet(scene, subObj?.Mesh, compMat, partFilament, plate, token);
                         continue;
                     }
 
-                    if (!cache.TryGetValue(path, out var fileMeshes))
-                        cache[path] = fileMeshes = LoadMeshFile(zip, path, scene, token);
+                    if (!cache.TryGetValue(comp.Path, out var fileMeshes))
+                        cache[comp.Path] = fileMeshes = LoadMeshFile(zip, comp.Path, scene, token);
 
-                    scene.DebugLog.Add($"comp path={path} localId={localId} fileMeshes=[{(string.Join(",", fileMeshes.Keys))}] found={fileMeshes.ContainsKey(localId)}");
+                    scene.DebugLog.Add($"comp path={comp.Path} localId={comp.ObjectId} fileMeshes=[{(string.Join(",", fileMeshes.Keys))}] found={fileMeshes.ContainsKey(comp.ObjectId)}");
 
-                    if (fileMeshes.TryGetValue(localId, out var meshSet) && meshSet != null)
+                    if (fileMeshes.TryGetValue(comp.ObjectId, out var meshSet) && meshSet != null)
                         AddMeshSet(scene, meshSet, compMat, partFilament, plate, token);
                 }
             }
             else
             {
-                var inline = ReadMeshInline(objEl, fil, scene, token);
-                AddMeshSet(scene, inline, mat, fil, plate, token);
+                AddMeshSet(scene, obj.Mesh, mat, fil, plate, token);
             }
         }
 
@@ -829,35 +799,238 @@ namespace QuickLook.Plugin.ThreeMFViewer
             return res;
         }
 
-        private static MeshSet ReadMeshInline(XElement objEl, int fallbackFilament, ThreeMFScene scene, CancellationToken token)
+        // One pass over the main model. Geometry is read straight into MeshSets as
+        // it appears, so a large inline model never becomes a DOM.
+        private static ModelDocument ReadModelContents(ZipArchive zip, ZipArchiveEntry entry, ThreeMFScene scene, CancellationToken token)
         {
-            var meshEl = objEl.Elements().FirstOrDefault(e => e.Name.LocalName == "mesh");
-            if (meshEl == null) return null;
+            var model = new ModelDocument();
+            var readStandardColours = scene.FilamentColours.Length == 0;
 
-            var meshSet = new MeshSet();
-            var verts = meshEl.Elements().FirstOrDefault(e => e.Name.LocalName == "vertices");
-            var positions = new List<Point3D>();
-            if (verts != null)
-                foreach (var v in verts.Elements().Where(e => e.Name.LocalName == "vertex"))
-                    positions.Add(new Point3D(Double(v.Attribute("x")?.Value), Double(v.Attribute("y")?.Value), Double(v.Attribute("z")?.Value)));
-
-            var tris = meshEl.Elements().FirstOrDefault(e => e.Name.LocalName == "triangles");
-            if (tris != null)
+            using (var stream = entry.Open())
+            using (var reader = XmlReader.Create(stream, new XmlReaderSettings
             {
+                DtdProcessing = DtdProcessing.Prohibit,
+                XmlResolver = null,
+                IgnoreComments = true,
+                MaxCharactersInDocument = MaxModelBytes,
+            }))
+            {
+                string pendingMetadata = null;
                 var readCount = 0;
-                foreach (var t in tris.Elements().Where(e => e.Name.LocalName == "triangle"))
+
+                while (reader.Read())
                 {
                     if ((++readCount & 0x3FF) == 0)
                         token.ThrowIfCancellationRequested();
-                    AddTriangle(meshSet, positions,
-                        (int)Double(AttributeValue(t, "v1")),
-                        (int)Double(AttributeValue(t, "v2")),
-                        (int)Double(AttributeValue(t, "v3")),
-                        PaintAttribute(t), scene.ColourFromElement(t, fallbackFilament), scene.FilamentColours.Length);
+
+                    if (reader.NodeType == XmlNodeType.Text)
+                    {
+                        if (pendingMetadata == "Title") model.Title = Clean(reader.Value);
+                        else if (pendingMetadata == "Designer") model.Designer = Clean(reader.Value);
+                        pendingMetadata = null;
+                        continue;
+                    }
+
+                    if (reader.NodeType != XmlNodeType.Element)
+                        continue;
+
+                    pendingMetadata = null;
+                    switch (reader.LocalName)
+                    {
+                        case "metadata":
+                            var key = Attr(reader, "name");
+                            if (key == "Title" || key == "Designer")
+                                pendingMetadata = key;
+                            break;
+
+                        case "basematerials":
+                        case "colorgroup":
+                            if (readStandardColours)
+                                scene.ReadColourResource(reader, model.Colours);
+                            break;
+
+                        case "build":
+                            ReadBuild(reader, model);
+                            break;
+
+                        case "object":
+                            ReadObject(reader, model, scene, token);
+                            break;
+                    }
                 }
             }
+
+            return model;
+        }
+
+        private static void ReadBuild(XmlReader reader, ModelDocument model)
+        {
+            using (var sub = reader.ReadSubtree())
+            {
+                var build = XElement.Load(sub);
+                foreach (var item in build.Elements().Where(e => e.Name.LocalName == "item"))
+                {
+                    if (!int.TryParse(item.Attribute("objectid")?.Value, out var objId))
+                        continue;
+                    model.Items.Add(new BuildItem
+                    {
+                        ObjId = objId,
+                        Mat = ParseMatrix(item.Attribute("transform")?.Value ?? "1 0 0 0 1 0 0 0 1 0 0 0"),
+                    });
+                }
+            }
+        }
+
+        private static void ReadObject(XmlReader reader, ModelDocument model, ThreeMFScene scene, CancellationToken token)
+        {
+            if (!int.TryParse(Attr(reader, "id"), out var id))
+                return;
+
+            var obj = new ModelObject
+            {
+                Id = id,
+                Colour = scene.ResolveColour(Attr(reader, "pid"), Attr(reader, "p1"), 0),
+            };
+            var depth = reader.Depth;
+
+            if (!reader.IsEmptyElement)
+            {
+                while (reader.Read())
+                {
+                    if (reader.NodeType == XmlNodeType.EndElement && reader.Depth == depth && reader.LocalName == "object")
+                        break;
+                    if (reader.NodeType != XmlNodeType.Element)
+                        continue;
+
+                    switch (reader.LocalName)
+                    {
+                        case "component":
+                            if (!int.TryParse(Attr(reader, "objectid"), out var componentId))
+                                break;
+                            if (obj.Components == null)
+                                obj.Components = new List<ModelComponent>();
+                            obj.Components.Add(new ModelComponent
+                            {
+                                ObjectId = componentId,
+                                Path = Attr(reader, "path"),
+                                Transform = ParseMatrix(Attr(reader, "transform") ?? "1 0 0 0 1 0 0 0 1 0 0 0"),
+                                Colour = scene.ResolveColour(Attr(reader, "pid"), Attr(reader, "p1"), 0),
+                            });
+                            break;
+
+                        case "mesh":
+                            ReadMesh(reader, obj, scene, token);
+                            break;
+                    }
+                }
+            }
+
+            model.Objects[id] = obj;
+        }
+
+        private static void ReadMesh(XmlReader reader, ModelObject obj, ThreeMFScene scene, CancellationToken token)
+        {
+            var depth = reader.Depth;
+            var meshSet = new MeshSet();
+            var positions = new List<Point3D>();
+            var paletteCount = scene.FilamentColours.Length;
+            var readCount = 0;
+
+            if (!reader.IsEmptyElement)
+            {
+                while (reader.Read())
+                {
+                    if (reader.NodeType == XmlNodeType.EndElement && reader.Depth == depth && reader.LocalName == "mesh")
+                        break;
+                    if (reader.NodeType != XmlNodeType.Element)
+                        continue;
+
+                    if ((++readCount & 0x3FF) == 0)
+                        token.ThrowIfCancellationRequested();
+
+                    switch (reader.LocalName)
+                    {
+                        case "vertex":
+                            double x = 0, y = 0, z = 0;
+                            if (reader.MoveToFirstAttribute())
+                            {
+                                do
+                                {
+                                    switch (reader.LocalName)
+                                    {
+                                        case "x": x = Double(reader.Value); break;
+                                        case "y": y = Double(reader.Value); break;
+                                        case "z": z = Double(reader.Value); break;
+                                    }
+                                } while (reader.MoveToNextAttribute());
+                                reader.MoveToElement();
+                            }
+                            positions.Add(new Point3D(x, y, z));
+                            break;
+
+                        case "triangle":
+                            scene.Progress.Triangles++;
+                            // One sweep of the attribute list: GetAttribute only
+                            // matches unqualified names, and a per-attribute fallback
+                            // scan costs more than the whole geometry pass.
+                            int v1 = -1, v2 = -1, v3 = -1;
+                            string pid = null, p1 = null, paint = null;
+                            if (reader.MoveToFirstAttribute())
+                            {
+                                do
+                                {
+                                    switch (reader.LocalName)
+                                    {
+                                        case "v1": v1 = (int)Double(reader.Value); break;
+                                        case "v2": v2 = (int)Double(reader.Value); break;
+                                        case "v3": v3 = (int)Double(reader.Value); break;
+                                        case "pid": pid = reader.Value; break;
+                                        case "p1": p1 = reader.Value; break;
+                                        case "paint_color":
+                                        case "mmu_segmentation": paint = reader.Value; break;
+                                    }
+                                } while (reader.MoveToNextAttribute());
+                                reader.MoveToElement();
+                            }
+
+                            // Keep the fallback at the object's own colour (0 when it
+                            // has none): AddMeshSet then applies the extruder or the
+                            // component-level colour, exactly as before.
+                            AddTriangle(meshSet, positions, v1, v2, v3, paint,
+                                scene.ResolveColour(pid, p1, obj.Colour),
+                                paletteCount);
+                            break;
+                    }
+                }
+            }
+
             meshSet.DropLookup();
-            return meshSet;
+            obj.Mesh = meshSet;
+        }
+
+        private static string Attr(XmlReader reader, string name)
+        {
+            var value = reader.GetAttribute(name);
+            if (value != null)
+                return value;
+            if (!reader.HasAttributes)
+                return null;
+
+            // GetAttribute only matches unqualified attributes; fall back to a
+            // local-name scan, restoring the reader to the element afterwards.
+            if (reader.NodeType == XmlNodeType.Attribute)
+                reader.MoveToElement();
+            reader.MoveToFirstAttribute();
+            do
+            {
+                if (reader.LocalName == name)
+                {
+                    value = reader.Value;
+                    break;
+                }
+            } while (reader.MoveToNextAttribute());
+            reader.MoveToElement();
+            return value;
         }
 
         private sealed class PaintNode
@@ -884,27 +1057,21 @@ namespace QuickLook.Plugin.ThreeMFViewer
             return value;
         }
 
-        private static string PaintAttribute(XElement element)
-            => element.Attributes().FirstOrDefault(a => a.Name.LocalName == "paint_color" ||
-                                                        a.Name.LocalName == "mmu_segmentation")?.Value;
-
-        private static string AttributeValue(XElement element, string name)
-            => element.Attributes().FirstOrDefault(a => a.Name.LocalName == name)?.Value;
-
         private static void AddTriangle(MeshSet meshSet, IList<Point3D> positions,
             int a, int b, int c, string paintData, int fallbackFilament, int paletteCount)
         {
             if (a < 0 || b < 0 || c < 0 || a >= positions.Count || b >= positions.Count || c >= positions.Count)
                 return;
 
-            var triangle = new[] { positions[a], positions[b], positions[c] };
             var tree = DecodePaintTree(paintData);
             if (tree == null)
             {
-                meshSet.AddTriangle(fallbackFilament, triangle[0], triangle[1], triangle[2]);
+                meshSet.AddTriangle(fallbackFilament, positions[a], positions[b], positions[c]);
                 return;
             }
-            EmitPaintedTriangle(meshSet, tree, triangle, fallbackFilament, paletteCount, 0);
+            EmitPaintedTriangle(meshSet, tree,
+                new[] { positions[a], positions[b], positions[c] },
+                fallbackFilament, paletteCount, 0);
         }
 
         // Bambu/Prusa encode facet painting as a reversed hex string containing
@@ -1107,28 +1274,6 @@ namespace QuickLook.Plugin.ThreeMFViewer
             catch { return Matrix3D.Identity; }
         }
 
-        private static XDocument LoadEntryXml(ZipArchiveEntry entry)
-        {
-            using (var s = entry.Open())
-            {
-                try
-                {
-                    using (var reader = XmlReader.Create(s, new XmlReaderSettings
-                    {
-                        DtdProcessing = DtdProcessing.Prohibit,
-                        XmlResolver = null,
-                        IgnoreComments = true,
-                        // XML size guard enforced by the reader itself; a byte-capping
-                        // stream wrapper measurably slows the parse of large models.
-                        MaxCharactersInDocument = MaxModelBytes,
-                    }))
-                        return XDocument.Load(reader, LoadOptions.None);
-                }
-                catch (InvalidDataException) { throw; }
-                catch { return new XDocument(new XElement("model")); }
-            }
-        }
-
         private static string ReadEntry(ZipArchiveEntry entry, long limit)
         {
             using (var s = new CappedStream(entry.Open(), limit))
@@ -1184,6 +1329,31 @@ namespace QuickLook.Plugin.ThreeMFViewer
         {
             public int ObjId;
             public Matrix3D Mat;
+        }
+
+        // Structure of the main model as collected by the streaming pass.
+        private sealed class ModelDocument
+        {
+            public readonly Dictionary<int, ModelObject> Objects = new Dictionary<int, ModelObject>();
+            public readonly List<BuildItem> Items = new List<BuildItem>();
+            public readonly List<string> Colours = new List<string>();
+            public string Title, Designer;
+        }
+
+        private sealed class ModelObject
+        {
+            public int Id;
+            public int Colour;                 // object-level pid/p1, 0 when unset
+            public List<ModelComponent> Components;
+            public MeshSet Mesh;               // inline geometry, null when the object only references others
+        }
+
+        private sealed class ModelComponent
+        {
+            public int ObjectId;
+            public string Path;                // null for a same-file reference
+            public Matrix3D Transform;
+            public int Colour;                 // component-level pid/p1, 0 when unset
         }
 
         // Zip entry sizes come from the archive's own directory and can lie. Cap
