@@ -116,7 +116,8 @@ namespace QL3MFHarness
                     {
                         maxX - minX, maxY - minY, maxZ - minZ
                     }.Max() / 2 * 1.2;
-                    var dir = new Vector3D(-0.8, -1.0, 0.4);
+                    // Front of a 3MF model is toward -Y, so look from there.
+                    var dir = new Vector3D(-2.0, 16.0, -20.0);
                     dir.Normalize();
                     var camPos = center - dir * (radius * 2.0);
 

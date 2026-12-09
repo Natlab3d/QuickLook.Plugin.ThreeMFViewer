@@ -315,6 +315,18 @@ namespace QuickLook.Plugin.ThreeMFViewer
                         ShowCoordinateSystem = false,
                     };
 
+                    // Helix's default camera sits at +Y looking toward -Y, which
+                    // is the back of a 3MF model: slicers put the front toward -Y.
+                    // Start from the front instead, keeping the same three-quarter
+                    // angle and height.
+                    viewport.Camera = new PerspectiveCamera
+                    {
+                        Position = new Point3D(2, -16, 20),
+                        LookDirection = new Vector3D(-2, 16, -20),
+                        UpDirection = new Vector3D(0, 0, 1),
+                        FieldOfView = 45,
+                    };
+
                     // --- left-drag orbits and right-drag pans; capture input so
                     //     QuickLook's window drag does not take over ---
                     var rotating = false;
