@@ -12,6 +12,7 @@ This is a plugin for [QuickLook](https://github.com/QL-Win/QuickLook), the free 
 - Rotate, pan and zoom with the mouse (see Controls below)
 - If the file has a preview picture, a button switches between the picture and the 3D model
 - For files with several plates, buttons (or the 1-9 keys) switch between them, using the plate pictures saved by the slicer
+- With one plate selected, the info line counts only that plate's parts and shows the plate name when the slicer saved one
 - While a big file loads, the window title shows how many triangles have been read
 
 ## Large files
@@ -35,6 +36,7 @@ The project targets .NET Framework 4.6.2 and uses WPF and HelixToolkit.Wpf.
 - Left-drag: rotate the model around its centre
 - Right-drag: pan the model across the viewport
 - Scroll wheel: zoom
+- Clicking the model does not take the keyboard: the arrow keys keep moving through the folder in Explorer
 - When an embedded image exists, use **Show image** / **Show 3D model** to switch views; scroll to zoom the image.
 
 ## Offline harness
