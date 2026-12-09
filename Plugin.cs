@@ -9,6 +9,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Media.Media3D;
+using System.Windows.Interop;
 using System.Threading;
 using System.Threading.Tasks;
 using HelixToolkit.Wpf;
@@ -18,6 +19,9 @@ namespace QuickLook.Plugin.ThreeMFViewer
 {
     public class Plugin : IViewer
     {
+        private const int WM_MOUSEACTIVATE = 0x0021;
+        private const int MA_NOACTIVATE = 3;
+
         private int _viewGeneration;
         private CancellationTokenSource _loadCts;
 
@@ -99,6 +103,22 @@ namespace QuickLook.Plugin.ThreeMFViewer
                 image.Freeze();
                 return image;
             }
+        }
+
+        // First descendant of the given type, or null. Used to reach Helix's
+        // camera controller inside the viewport template.
+        private static T FindDescendant<T>(DependencyObject root) where T : DependencyObject
+        {
+            if (root == null) return null;
+            var count = VisualTreeHelper.GetChildrenCount(root);
+            for (var i = 0; i < count; i++)
+            {
+                var child = VisualTreeHelper.GetChild(root, i);
+                if (child is T match) return match;
+                var nested = FindDescendant<T>(child);
+                if (nested != null) return nested;
+            }
+            return null;
         }
 
         // Slide the camera parallel to the screen so the model follows the
@@ -402,8 +422,33 @@ namespace QuickLook.Plugin.ThreeMFViewer
                         viewport.Children.Add(vis);
                     }
 
-                    info.Inlines.Add(new Run($"{scene.PartCount} part(s)" +
-                                (scene.Simplified ? "   (simplified for preview)" : string.Empty)));
+                    var infoLine = new Run(string.Empty);
+                    info.Inlines.Add(infoLine);
+
+                    // The count follows the plate filter: a fixed file total next to
+                    // a single-plate view reads as wrong. Names are optional extras
+                    // from the slicer, so the plate number always stays the anchor.
+                    Action<int> setInfo = plate =>
+                    {
+                        var parts = plate == 0
+                            ? scene.PartCount
+                            : (scene.PartCountByPlate.TryGetValue(plate, out var onPlate) ? onPlate : 0);
+                        var text = parts == 1 ? "1 part" : $"{parts} part(s)";
+                        if (plate > 0)
+                        {
+                            text += $" · plate {plate}";
+                            if (scene.PlateNames.TryGetValue(plate, out var plateName))
+                                text += " · " + plateName;
+                        }
+                        else if (scene.PlateNumbers.Length > 1)
+                        {
+                            text += $" · {scene.PlateNumbers.Length} plates";
+                        }
+                        if (scene.Simplified)
+                            text += "   (simplified for preview)";
+                        infoLine.Text = text;
+                    };
+                    setInfo(0);
                     info.Inlines.Add(new Run("\nLeft-drag to rotate, right-drag to pan, scroll to zoom.")
                     {
                         Foreground = new SolidColorBrush(Color.FromRgb(176, 176, 176)),
@@ -548,6 +593,7 @@ namespace QuickLook.Plugin.ThreeMFViewer
                                 }
                             }
                             setActive(plate);
+                            setInfo(plate);
                             if (updateImage != null) updateImage(plate);
                             viewport.ZoomExtents(120);
                         };
@@ -564,6 +610,8 @@ namespace QuickLook.Plugin.ThreeMFViewer
                                 BorderThickness = new Thickness(1),
                                 Focusable = false,
                             };
+                            if (scene.PlateNames.TryGetValue(plate, out var plateName))
+                                pill.ToolTip = plateName;
                             pill.Click += (s, e) => showPlate(plate);
                             pills.Add(pill);
                             bar.Children.Add(pill);
@@ -574,18 +622,61 @@ namespace QuickLook.Plugin.ThreeMFViewer
                             addPill(plate, plate.ToString());
 
                         preview.Children.Add(bar);
-                        preview.Focusable = true;
-                        preview.KeyDown += (s, e) =>
+                        // Do not focus the preview on load, and keep clicks on the
+                        // 3D view from activating QuickLook's window either. File
+                        // switching by arrow keys only works while Explorer owns the
+                        // keyboard; once this window is foreground QuickLook cannot
+                        // read the selection, and Helix's camera controller takes
+                        // the arrows and rotates the model instead.
+                        preview.Loaded += (s, e) =>
                         {
-                            if (e.Key < Key.D0 || e.Key > Key.D9) return;
-                            var plate = e.Key - Key.D0;
-                            if (plate == 0 || scene.PlateNumbers.Contains(plate))
+                            // Helix focuses its camera controller on mouse-down for
+                            // keyboard orbit, and that Focus() activates QuickLook's
+                            // window. Keep it unfocusable: mouse orbit still works,
+                            // arrows stay with Explorer and switch files.
+                            var controller = FindDescendant<CameraController>(viewport);
+                            if (controller != null) controller.Focusable = false;
+
+                            var source = PresentationSource.FromVisual(preview) as HwndSource;
+                            if (source != null)
                             {
-                                showPlate(plate);
-                                e.Handled = true;
+                                HwndSourceHook hook = (IntPtr h, int msg, IntPtr w, IntPtr l, ref bool handled) =>
+                                {
+                                    if (msg != WM_MOUSEACTIVATE || !preview.IsMouseOver)
+                                        return IntPtr.Zero;
+                                    handled = true;
+                                    return (IntPtr)MA_NOACTIVATE;
+                                };
+                                source.AddHook(hook);
+                                preview.Unloaded += (s2, e2) => source.RemoveHook(hook);
+                            }
+
+                            // Plate shortcuts still work when the window is active
+                            // (e.g. it was activated from its title bar).
+                            var host = Window.GetWindow(preview);
+                            if (host != null)
+                            {
+                                KeyEventHandler keys = (s2, e2) =>
+                                {
+                                    if (e2.Key < Key.D0 || e2.Key > Key.D9) return;
+                                    var plate = e2.Key - Key.D0;
+                                    if (plate == 0 || scene.PlateNumbers.Contains(plate))
+                                    {
+                                        showPlate(plate);
+                                        e2.Handled = true;
+                                    }
+                                };
+                                host.PreviewKeyDown += keys;
+                                preview.Unloaded += (s2, e2) => host.PreviewKeyDown -= keys;
                             }
                         };
-                        preview.Loaded += (s, e) => preview.Focus();
+                        // Arrows belong to file navigation, never to the camera.
+                        preview.PreviewKeyDown += (s, e) =>
+                        {
+                            if (e.Key == Key.Left || e.Key == Key.Right ||
+                                e.Key == Key.Up || e.Key == Key.Down)
+                                e.Handled = true;
+                        };
                         setActive(0);
                     }
 

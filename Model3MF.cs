@@ -120,6 +120,8 @@ namespace QuickLook.Plugin.ThreeMFViewer
         public byte[] EmbeddedThumbnail;
         public int[] PlateNumbers = Array.Empty<int>();
         public readonly Dictionary<int, byte[]> PlateThumbnails = new Dictionary<int, byte[]>();
+        public readonly Dictionary<int, string> PlateNames = new Dictionary<int, string>();
+        public readonly Dictionary<int, int> PartCountByPlate = new Dictionary<int, int>();
         public string Title, Designer;
         public bool Simplified;
         public readonly List<string> DebugLog = new List<string>();
@@ -322,6 +324,16 @@ namespace QuickLook.Plugin.ThreeMFViewer
                     foreach (Match om2 in rxObj.Matches(pm.Value))
                         if (int.TryParse(om2.Groups["id"].Value, out var plateObjectId))
                             scene._plateByObject[plateObjectId] = plateIndex;
+
+                    // Optional human name the user gave the plate in the slicer.
+                    var name = Regex.Match(pm.Value, @"key=""plater_name"" value=""(?<n>[^""]*)""");
+                    if (name.Success && !string.IsNullOrWhiteSpace(name.Groups["n"].Value))
+                    {
+                        var plateName = Clean(name.Groups["n"].Value);
+                        if (plateName.Length > 60)
+                            plateName = plateName.Substring(0, 57) + "...";
+                        scene.PlateNames[plateIndex] = plateName;
+                    }
                 }
             }
         }
@@ -612,7 +624,11 @@ namespace QuickLook.Plugin.ThreeMFViewer
                 });
                 added = true;
             }
-            if (added) scene.PartCount++;
+            if (added)
+            {
+                scene.PartCount++;
+                scene.PartCountByPlate[plate] = (scene.PartCountByPlate.TryGetValue(plate, out var onPlate) ? onPlate : 0) + 1;
+            }
         }
 
         private struct GridKey : IEquatable<GridKey>
