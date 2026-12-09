@@ -8,14 +8,15 @@ This is a plugin for [QuickLook](https://github.com/QL-Win/QuickLook), the free 
 
 ## What it shows
 
-- The model in the colours stored by Bambu Studio, including painted regions
+- The model in the colours stored in the file: Bambu Studio filament colours (including painted regions), standard 3MF colour groups, or PrusaSlicer's project config
 - Rotate, pan and zoom with the mouse (see Controls below)
 - If the file has a preview picture, a button switches between the picture and the 3D model
+- For files with several plates, buttons (or the 1-9 keys) switch between them, using the plate pictures saved by the slicer
 - While a big file loads, the window title shows how many triangles have been read
 
 ## Large files
 
-Very detailed models are simplified a little so they open quickly, and the info line says "simplified for preview". A 28 MB multi-colour file opened in about 5 seconds on the author's PC. A big model can use around 1 GB while the preview is open. After you close it, the plugin trims QuickLook's memory back towards its normal size; the preview's graphics memory is fully released the next time you preview something.
+Very detailed models are simplified a little so they open quickly, and the info line says "simplified for preview". Geometry is read straight from the package as it streams past, so a model stored inside the file is never parsed into a second full copy. A 46 MB file with its mesh inside opened in about 1.4 seconds on the author's PC and peaked around 650 MB; a very heavy file can still use around 1 GB while the preview is open. After you close it, the plugin trims QuickLook's memory back towards its normal size; the preview's graphics memory is fully released the next time you preview something.
 
 ## Install
 
