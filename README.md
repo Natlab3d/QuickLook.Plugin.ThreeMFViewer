@@ -37,7 +37,7 @@ The project targets .NET Framework 4.6.2 and uses WPF and HelixToolkit.Wpf.
 - Right-drag: pan the model across the viewport
 - Scroll wheel: zoom
 - Clicking the model does not take the keyboard: the arrow keys keep moving through the folder in Explorer
-- When an embedded image exists, use **Show image** / **Show 3D model** to switch views; scroll to zoom the image. The plate bar is hidden while the image is shown, so it always means "show this plate in 3D".
+- When an embedded image exists, use **Show image** / **Show 3D model** to switch views; scroll to zoom the image. The plate bar is hidden while the image is shown, so it always means "show this plate in 3D". The picture is the file's own cover and does not change when you pick a plate.
 
 ## Offline harness
 

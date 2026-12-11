@@ -490,10 +490,11 @@ namespace QuickLook.Plugin.ThreeMFViewer
                             Trap("embedded thumbnail decode failed: " + e.Message);
                         }
                     }
+                    // The picture button always shows the file's own cover. When the file
+                    // has none, the first plate picture is used instead, so the image does
+                    // not change when you pick a plate.
                     if (thumbnail == null && plateImages.Count > 0)
                         thumbnail = plateImages.Values.First();
-
-                    Action<int> updateImage = null;
 
                     if (thumbnail != null)
                     {
@@ -529,16 +530,6 @@ namespace QuickLook.Plugin.ThreeMFViewer
                             Focusable = false,
                         };
                         bool showingImage = false;
-                        updateImage = plate =>
-                        {
-                            if (plate > 0 && plateImages.TryGetValue(plate, out var image))
-                                imageView.Source = image;
-                            else
-                                imageView.Source = thumbnail;
-                            toggleImage.Visibility = imageView.Source != null
-                                ? Visibility.Visible
-                                : Visibility.Collapsed;
-                        };
                         var controlHint = (Run)info.Inlines.LastInline;
                         toggleImage.Click += (s, e) =>
                         {
@@ -610,7 +601,6 @@ namespace QuickLook.Plugin.ThreeMFViewer
                                 }
                                 setActive(plate);
                                 setInfo(plate);
-                                if (updateImage != null) updateImage(plate);
                                 // An empty plate has nothing to fit: asking the camera to
                                 // frame it would put the viewer in a broken state.
                                 if (shown > 0)
