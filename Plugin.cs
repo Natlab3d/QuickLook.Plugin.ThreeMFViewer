@@ -22,7 +22,11 @@ namespace QuickLook.Plugin.ThreeMFViewer
         private const int WM_MOUSEACTIVATE = 0x0021;
         private const int MA_NOACTIVATE = 3;
 
-        private int _viewGeneration;
+        // QuickLook builds a fresh Plugin for each preview, so the generation has to
+        // be shared: the previous preview's Cleanup timer must see that a new load
+        // started and skip its GC / working-set trim.
+        private static int _viewGeneration;
+        private static volatile Plugin _activeInstance;
         private CancellationTokenSource _loadCts;
 
         // QuickLook's own working set before our preview started, so a big preview is
@@ -48,9 +52,9 @@ namespace QuickLook.Plugin.ThreeMFViewer
         {
             try
             {
-                if (_trapLines > 2000) return;
                 lock (TrapLock)
                 {
+                    if (_trapLines > 2000) return;
                     var dir = Environment.GetEnvironmentVariable("TEMP");
                     var file = Path.Combine(string.IsNullOrEmpty(dir) ? @"C:\Temp" : dir,
                         "QuickLook.ThreeMFViewer.trap.log");
@@ -235,6 +239,7 @@ namespace QuickLook.Plugin.ThreeMFViewer
         public void View(string path, ContextObject context)
         {
             var generation = Interlocked.Increment(ref _viewGeneration);
+            _activeInstance = this;
             // Abandon any load still running for the previous preview.
             _loadCts?.Cancel();
             var loadCts = new CancellationTokenSource();
@@ -433,7 +438,7 @@ namespace QuickLook.Plugin.ThreeMFViewer
                         var parts = plate == 0
                             ? scene.PartCount
                             : (scene.PartCountByPlate.TryGetValue(plate, out var onPlate) ? onPlate : 0);
-                        var text = parts == 1 ? "1 part" : $"{parts} part(s)";
+                        var text = parts == 1 ? "1 part" : $"{parts} parts";
                         if (plate > 0)
                         {
                             text += $" · plate {plate}";
@@ -458,6 +463,9 @@ namespace QuickLook.Plugin.ThreeMFViewer
                     preview.Children.Add(viewport);
 
                     var plateImages = new Dictionary<int, BitmapImage>();
+                    // Filled in below when the file has more than one plate. Hidden while
+                    // the image view is showing, so the bar always means "show in 3D".
+                    StackPanel plateBar = null;
                     foreach (var pair in scene.PlateThumbnails)
                     {
                         try
@@ -546,6 +554,9 @@ namespace QuickLook.Plugin.ThreeMFViewer
                                 scale.ScaleX = 1;
                                 scale.ScaleY = 1;
                             }
+                            if (plateBar != null)
+                                plateBar.Visibility = showingImage ? Visibility.Collapsed : Visibility.Visible;
+                            Trap("image mode " + (showingImage ? "on" : "off"));
                         };
 
                         preview.Children.Add(imageView);
@@ -561,6 +572,7 @@ namespace QuickLook.Plugin.ThreeMFViewer
                             HorizontalAlignment = HorizontalAlignment.Left,
                             VerticalAlignment = VerticalAlignment.Top,
                         };
+                        plateBar = bar;
                         var pills = new List<Button>();
 
                         Action<int> setActive = plate =>
@@ -579,23 +591,39 @@ namespace QuickLook.Plugin.ThreeMFViewer
 
                         Action<int> showPlate = plate =>
                         {
-                            foreach (var entry in partVisuals)
+                            try
                             {
-                                var show = plate == 0 || entry.Key == plate;
-                                if (show)
+                                var shown = 0;
+                                foreach (var entry in partVisuals)
                                 {
-                                    if (!viewport.Children.Contains(entry.Value))
-                                        viewport.Children.Add(entry.Value);
+                                    var show = plate == 0 || entry.Key == plate;
+                                    if (show)
+                                    {
+                                        shown++;
+                                        if (!viewport.Children.Contains(entry.Value))
+                                            viewport.Children.Add(entry.Value);
+                                    }
+                                    else
+                                    {
+                                        viewport.Children.Remove(entry.Value);
+                                    }
                                 }
+                                setActive(plate);
+                                setInfo(plate);
+                                if (updateImage != null) updateImage(plate);
+                                // An empty plate has nothing to fit: asking the camera to
+                                // frame it would put the viewer in a broken state.
+                                if (shown > 0)
+                                    viewport.ZoomExtents(120);
                                 else
-                                {
-                                    viewport.Children.Remove(entry.Value);
-                                }
+                                    Trap($"plate {plate}: no parts, camera left alone");
+                                Trap($"plate {plate}: {shown} part(s) shown");
                             }
-                            setActive(plate);
-                            setInfo(plate);
-                            if (updateImage != null) updateImage(plate);
-                            viewport.ZoomExtents(120);
+                            catch (Exception e)
+                            {
+                                // A plate switch must never cost the preview window.
+                                Trap($"showPlate({plate}) failed: {e.GetType().Name}: {e.Message}");
+                            }
                         };
 
                         Action<int, string> addPill = (plate, label) =>
@@ -722,12 +750,17 @@ namespace QuickLook.Plugin.ThreeMFViewer
 
         public void Cleanup()
         {
-            var generation = Interlocked.Increment(ref _viewGeneration);
             _loadCts?.Cancel();
+            // If a newer preview has already taken over, this instance must not
+            // collect or trim: that would run in the middle of the new load.
+            if (!ReferenceEquals(_activeInstance, this))
+                return;
+            var generation = Interlocked.Increment(ref _viewGeneration);
             // Once QuickLook has dropped the preview, release its large lists and 3D
             // render data now; an idle process may not collect them for a long time.
             Task.Delay(1000).ContinueWith(_ =>
             {
+                if (!ReferenceEquals(_activeInstance, this)) return;
                 if (generation != Volatile.Read(ref _viewGeneration)) return; // another preview started
                 System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
                 GC.Collect();
