@@ -1,6 +1,6 @@
 # QuickLook.Plugin.ThreeMFViewer
 
-Preview 3MF and Bambu Studio files without opening a slicer: select a `.3mf`, `.bambu` or `.bambustudio` file in Explorer, press Space, and turn the model around.
+Preview 3MF files without opening a slicer: select a `.3mf` file in Explorer (Bambu Studio `.bambu` and `.bambustudio` projects work too), press Space, and turn the model around.
 
 ![QuickLook previewing a 3MF file](docs/preview.gif)
 
@@ -36,6 +36,7 @@ The project targets .NET Framework 4.6.2 and uses WPF and HelixToolkit.Wpf.
 - Left-drag: rotate the model around its centre
 - Right-drag: pan the model across the viewport
 - Scroll wheel: zoom
+- `1`-`9` or the plate buttons: show one plate of a multi-plate file; `0` or the **All** button shows every plate again
 - Clicking the model does not take the keyboard: the arrow keys keep moving through the folder in Explorer
 - When an embedded image exists, use **Show image** / **Show 3D model** to switch views; scroll to zoom the image. The plate bar is hidden while the image is shown, so it always means "show this plate in 3D". The picture is the file's own cover and does not change when you pick a plate.
 
