@@ -331,3 +331,9 @@ ASALocalRun/
 /*.qlplugin
 /GitVersion.cs
 /QuickLook.Plugin.Metadata.config
+
+# Project records and local fixtures (tracked locally, not published)
+WORK-LOG.md
+QuickLook.Plugin.ThreeMFViewer-source.zip
+harness/*.png
+docs/*.webp

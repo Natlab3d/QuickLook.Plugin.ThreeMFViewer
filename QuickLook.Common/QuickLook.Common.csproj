@@ -52,6 +52,6 @@
 	</ItemGroup>
 
 	<PropertyGroup>
-		<PreBuildEvent>powershell -file "$(SolutionDir)Scripts\update-version.ps1"</PreBuildEvent>
+		<PreBuildEvent>powershell -file "$(MSBuildThisFileDirectory)..\Scripts\update-version.ps1"</PreBuildEvent>
 	</PropertyGroup>
 </Project>

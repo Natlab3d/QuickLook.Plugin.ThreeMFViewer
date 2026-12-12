@@ -11,7 +11,7 @@ This is a plugin for [QuickLook](https://github.com/QL-Win/QuickLook), the free 
 - The model in the colours stored in the file: Bambu Studio filament colours (including painted regions), standard 3MF colour groups, or PrusaSlicer's project config
 - Rotate, pan and zoom with the mouse (see Controls below)
 - If the file has a preview picture, a button switches between the picture and the 3D model
-- For files with several plates, buttons (or the 1-9 keys) switch between them, using the plate pictures saved by the slicer
+- For files with several plates, buttons (or the 1-9 keys) switch between them, using the plate numbers and names saved by the slicer
 - With one plate selected, the info line counts only that plate's parts and shows the plate name when the slicer saved one
 - While a big file loads, the window title shows how many triangles have been read
 
@@ -42,6 +42,11 @@ The project targets .NET Framework 4.6.2 and uses WPF and HelixToolkit.Wpf.
 ## Offline harness
 
 Build `harness\QL3MFHarness.csproj` and run `QL3MFHarness <file.3mf> <out.png>` to render a local test file to PNG.
+
+## Licence
+
+GPLv3 — see `LICENSE.txt`. `QuickLook.Common/` is a vendored copy of QuickLook's
+plugin SDK, Copyright (C) 2017 Paddy Xu, also GPLv3; its original headers are kept.
 
 ## If something goes wrong
 

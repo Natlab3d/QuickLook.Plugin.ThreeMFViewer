@@ -1,3 +1,4 @@
+﻿// QuickLook.Plugin.ThreeMFViewer - GPLv3, see LICENSE.txt. Copyright (C) 2026 Natlab3d.
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -54,10 +55,17 @@ namespace QuickLook.Plugin.ThreeMFViewer
             {
                 lock (TrapLock)
                 {
-                    if (_trapLines > 2000) return;
                     var dir = Environment.GetEnvironmentVariable("TEMP");
                     var file = Path.Combine(string.IsNullOrEmpty(dir) ? @"C:\Temp" : dir,
                         "QuickLook.ThreeMFViewer.trap.log");
+
+                    // Roll over instead of going silent: QuickLook can run for days, and
+                    // the old cap stopped all logging for the rest of the process.
+                    if (_trapLines > 2000)
+                    {
+                        try { File.Delete(file); } catch { /* keep going */ }
+                        _trapLines = 0;
+                    }
 
                     try
                     {
@@ -97,12 +105,30 @@ namespace QuickLook.Plugin.ThreeMFViewer
 
         private static BitmapImage DecodeThumbnail(byte[] data)
         {
+            // A few hundred compressed kilobytes can expand to a huge pixel buffer.
+            // Read the header first and decode oversized images at a bounded width.
+            const int maxSide = 4096;
+            int width = 0, height = 0;
+            try
+            {
+                using (var probe = new MemoryStream(data, false))
+                {
+                    var frame = BitmapFrame.Create(probe, BitmapCreateOptions.DelayCreation,
+                        BitmapCacheOption.None);
+                    width = frame.PixelWidth;
+                    height = frame.PixelHeight;
+                }
+            }
+            catch { /* undecodable: let the normal decode below report it */ }
+
             using (var stream = new MemoryStream(data, false))
             {
                 var image = new BitmapImage();
                 image.BeginInit();
                 image.CacheOption = BitmapCacheOption.OnLoad;
                 image.StreamSource = stream;
+                if (width > maxSide || height > maxSide)
+                    image.DecodePixelWidth = maxSide;
                 image.EndInit();
                 image.Freeze();
                 return image;
@@ -201,8 +227,11 @@ namespace QuickLook.Plugin.ThreeMFViewer
         // Keep the lowest working set seen: that is how big this machine's QuickLook is when idle.
         private static void NoteBaseline()
         {
-            var ws = System.Diagnostics.Process.GetCurrentProcess().WorkingSet64;
-            if (_baselineWs == 0 || ws < _baselineWs) _baselineWs = ws;
+            using (var self = System.Diagnostics.Process.GetCurrentProcess())
+            {
+                var ws = self.WorkingSet64;
+                if (_baselineWs == 0 || ws < _baselineWs) _baselineWs = ws;
+            }
         }
 
         public bool CanHandle(string path)
@@ -253,7 +282,18 @@ namespace QuickLook.Plugin.ThreeMFViewer
             }
             context.IsBusy = true;
             context.Title = Path.GetFileName(path);
-            Trap($"===== View {Path.GetExtension(path)} ({new FileInfo(path).Length / 1024.0 / 1024.0:0.#} MB)");
+            string sizeText;
+            try
+            {
+                // The file can be renamed, deleted or still being written between the
+                // selection and this call; a missing size must not kill the preview.
+                sizeText = $"{new FileInfo(path).Length / 1024.0 / 1024.0:0.#} MB";
+            }
+            catch
+            {
+                sizeText = "unknown size";
+            }
+            Trap($"===== View {Path.GetExtension(path)} ({sizeText})");
 
             // Parsing and mesh preparation are CPU-heavy. Keep them off QuickLook's UI
             // thread so large 3MFs do not make the whole preview appear hung.
@@ -266,7 +306,7 @@ namespace QuickLook.Plugin.ThreeMFViewer
                 VerticalAlignment = VerticalAlignment.Center,
                 TextAlignment = TextAlignment.Center,
                 FontSize = 16,
-                Text = "Loading…",
+                Text = "Loadingâ€¦",
             };
             var timer = new System.Windows.Threading.DispatcherTimer(
                 System.Windows.Threading.DispatcherPriority.Background, dispatcher)
@@ -276,10 +316,10 @@ namespace QuickLook.Plugin.ThreeMFViewer
                 if (generation != Volatile.Read(ref _viewGeneration)) { timer.Stop(); return; }
                 var n = progress.Triangles;
                 loading.Text = n > 0
-                    ? $"Loading… {n:N0} triangles read\n{progress.Phase}"
-                    : $"Loading… {progress.Phase}";
+                    ? $"Loadingâ€¦ {n:N0} triangles read\n{progress.Phase}"
+                    : $"Loadingâ€¦ {progress.Phase}";
                 // The busy indicator may cover the view, so show the count in the title too.
-                context.Title = Path.GetFileName(path) + (n > 0 ? $"   —   loading {n:N0} triangles" : "   —   loading…");
+                context.Title = Path.GetFileName(path) + (n > 0 ? $"   â€”   loading {n:N0} triangles" : "   â€”   loadingâ€¦");
             };
             dispatcher.BeginInvoke(new Action(() =>
             {
@@ -318,7 +358,7 @@ namespace QuickLook.Plugin.ThreeMFViewer
         {
             try
             {
-                Trap($"parse: parts={scene.PartCount} renderMeshes={scene.Parts.Count} palette={scene.FilamentColours.Length} simplified={scene.Simplified} center={scene.Center:0} radius={scene.Radius:0}");
+                Trap($"parse: parts={scene.PartCount} renderMeshes={scene.Parts.Count} palette={scene.FilamentColours.Length} simplified={scene.Simplified} tris={scene.RenderedTriangles} center={scene.Center:0} radius={scene.Radius:0}");
 
                 // info bar, docked to the window bottom so it can never be pushed away
                 var info = new TextBlock
@@ -441,13 +481,13 @@ namespace QuickLook.Plugin.ThreeMFViewer
                         var text = parts == 1 ? "1 part" : $"{parts} parts";
                         if (plate > 0)
                         {
-                            text += $" · plate {plate}";
+                            text += $" Â· plate {plate}";
                             if (scene.PlateNames.TryGetValue(plate, out var plateName))
-                                text += " · " + plateName;
+                                text += " Â· " + plateName;
                         }
                         else if (scene.PlateNumbers.Length > 1)
                         {
-                            text += $" · {scene.PlateNumbers.Length} plates";
+                            text += $" Â· {scene.PlateNumbers.Length} plates";
                         }
                         if (scene.Simplified)
                             text += "   (simplified for preview)";
@@ -462,21 +502,9 @@ namespace QuickLook.Plugin.ThreeMFViewer
                     var preview = new Grid { ClipToBounds = true };
                     preview.Children.Add(viewport);
 
-                    var plateImages = new Dictionary<int, BitmapImage>();
-                    // Filled in below when the file has more than one plate. Hidden while
-                    // the image view is showing, so the bar always means "show in 3D".
+                    // The bar is hidden while the image view is showing, so it always
+                    // means "show in 3D".
                     StackPanel plateBar = null;
-                    foreach (var pair in scene.PlateThumbnails)
-                    {
-                        try
-                        {
-                            plateImages[pair.Key] = DecodeThumbnail(pair.Value);
-                        }
-                        catch (Exception e)
-                        {
-                            Trap($"plate {pair.Key} thumbnail decode failed: {e.Message}");
-                        }
-                    }
 
                     BitmapImage thumbnail = null;
                     if (scene.EmbeddedThumbnail != null)
@@ -490,11 +518,22 @@ namespace QuickLook.Plugin.ThreeMFViewer
                             Trap("embedded thumbnail decode failed: " + e.Message);
                         }
                     }
-                    // The picture button always shows the file's own cover. When the file
-                    // has none, the first plate picture is used instead, so the image does
-                    // not change when you pick a plate.
-                    if (thumbnail == null && plateImages.Count > 0)
-                        thumbnail = plateImages.Values.First();
+                    // The picture always shows the file's own cover. When the file has
+                    // none, the first plate picture is used instead, so the image does
+                    // not change when you pick a plate. Only that one is decoded: plate
+                    // pictures are not shown on the buttons.
+                    if (thumbnail == null && scene.PlateThumbnails.Count > 0)
+                    {
+                        try
+                        {
+                            thumbnail = DecodeThumbnail(
+                                scene.PlateThumbnails.OrderBy(p => p.Key).First().Value);
+                        }
+                        catch (Exception e)
+                        {
+                            Trap("plate thumbnail decode failed: " + e.Message);
+                        }
+                    }
 
                     if (thumbnail != null)
                     {
@@ -646,54 +685,24 @@ namespace QuickLook.Plugin.ThreeMFViewer
                         // keyboard; once this window is foreground QuickLook cannot
                         // read the selection, and Helix's camera controller takes
                         // the arrows and rotates the model instead.
+                        // Plate shortcuts still work when the window is active
+                        // (e.g. it was activated from its title bar).
                         preview.Loaded += (s, e) =>
                         {
-                            // Helix focuses its camera controller on mouse-down for
-                            // keyboard orbit, and that Focus() activates QuickLook's
-                            // window. Keep it unfocusable: mouse orbit still works,
-                            // arrows stay with Explorer and switch files.
-                            var controller = FindDescendant<CameraController>(viewport);
-                            if (controller != null) controller.Focusable = false;
-
-                            var source = PresentationSource.FromVisual(preview) as HwndSource;
-                            if (source != null)
-                            {
-                                HwndSourceHook hook = (IntPtr h, int msg, IntPtr w, IntPtr l, ref bool handled) =>
-                                {
-                                    if (msg != WM_MOUSEACTIVATE || !preview.IsMouseOver)
-                                        return IntPtr.Zero;
-                                    handled = true;
-                                    return (IntPtr)MA_NOACTIVATE;
-                                };
-                                source.AddHook(hook);
-                                preview.Unloaded += (s2, e2) => source.RemoveHook(hook);
-                            }
-
-                            // Plate shortcuts still work when the window is active
-                            // (e.g. it was activated from its title bar).
                             var host = Window.GetWindow(preview);
-                            if (host != null)
+                            if (host == null) return;
+                            KeyEventHandler keys = (s2, e2) =>
                             {
-                                KeyEventHandler keys = (s2, e2) =>
+                                if (e2.Key < Key.D0 || e2.Key > Key.D9) return;
+                                var plate = e2.Key - Key.D0;
+                                if (plate == 0 || scene.PlateNumbers.Contains(plate))
                                 {
-                                    if (e2.Key < Key.D0 || e2.Key > Key.D9) return;
-                                    var plate = e2.Key - Key.D0;
-                                    if (plate == 0 || scene.PlateNumbers.Contains(plate))
-                                    {
-                                        showPlate(plate);
-                                        e2.Handled = true;
-                                    }
-                                };
-                                host.PreviewKeyDown += keys;
-                                preview.Unloaded += (s2, e2) => host.PreviewKeyDown -= keys;
-                            }
-                        };
-                        // Arrows belong to file navigation, never to the camera.
-                        preview.PreviewKeyDown += (s, e) =>
-                        {
-                            if (e.Key == Key.Left || e.Key == Key.Right ||
-                                e.Key == Key.Up || e.Key == Key.Down)
-                                e.Handled = true;
+                                    showPlate(plate);
+                                    e2.Handled = true;
+                                }
+                            };
+                            host.PreviewKeyDown += keys;
+                            preview.Unloaded += (s2, e2) => host.PreviewKeyDown -= keys;
                         };
                         setActive(0);
                     }
@@ -702,6 +711,43 @@ namespace QuickLook.Plugin.ThreeMFViewer
                     DockPanel.SetDock(info, Dock.Bottom);
                     dock.Children.Add(info);
                     dock.Children.Add(preview);
+
+                    // Focus and arrow keys are protected for every file, including the
+                    // single-plate ones: clicking the model must not take the keyboard
+                    // away from Explorer's file list.
+                    dock.Loaded += (s, e) =>
+                    {
+                        // Helix focuses its camera controller on mouse-down, and that
+                        // Focus() activates QuickLook's window; arrows would then orbit
+                        // the model instead of changing files.
+                        var controller = FindDescendant<CameraController>(preview);
+                        if (controller != null) controller.Focusable = false;
+
+                        // The window-level hook is what keeps a click from activating
+                        // QuickLook. It covers the whole dock, so the info line counts
+                        // too, not just the 3D area.
+                        var source = PresentationSource.FromVisual(dock) as HwndSource;
+                        if (source != null)
+                        {
+                            HwndSourceHook hook = (IntPtr h, int msg, IntPtr w, IntPtr l, ref bool handled) =>
+                            {
+                                if (msg != WM_MOUSEACTIVATE || !dock.IsMouseOver)
+                                    return IntPtr.Zero;
+                                handled = true;
+                                return (IntPtr)MA_NOACTIVATE;
+                            };
+                            source.AddHook(hook);
+                            dock.Unloaded += (s2, e2) => source.RemoveHook(hook);
+                        }
+
+                        // Arrows belong to file navigation, never to the camera.
+                        dock.PreviewKeyDown += (s2, e2) =>
+                        {
+                            if (e2.Key == Key.Left || e2.Key == Key.Right ||
+                                e2.Key == Key.Up || e2.Key == Key.Down)
+                                e2.Handled = true;
+                        };
+                    };
                     context.ViewerContent = dock;
                 }
                 else
@@ -762,15 +808,18 @@ namespace QuickLook.Plugin.ThreeMFViewer
                 // is far above the size it had before our preview, trim it back to about that
                 // size (plus some slack): the most recently used pages stay resident, and
                 // the cap is lifted at once.
-                var self = System.Diagnostics.Process.GetCurrentProcess();
                 var target = _baselineWs + Slack;
-                if (self.WorkingSet64 > _baselineWs + 2 * Slack)
+                using (var self = System.Diagnostics.Process.GetCurrentProcess())
                 {
-                    SetProcessWorkingSetSizeEx(self.Handle, (IntPtr)Math.Min(16L * 1024 * 1024, target), (IntPtr)target, 0);
-                    SetProcessWorkingSetSizeEx(self.Handle, (IntPtr)(200L * 1024), new IntPtr(IntPtr.Size == 8 ? 1L << 40 : int.MaxValue), 0);
+                    if (self.WorkingSet64 > _baselineWs + 2 * Slack)
+                    {
+                        SetProcessWorkingSetSizeEx(self.Handle, (IntPtr)Math.Min(16L * 1024 * 1024, target), (IntPtr)target, 0);
+                        SetProcessWorkingSetSizeEx(self.Handle, (IntPtr)(200L * 1024), new IntPtr(IntPtr.Size == 8 ? 1L << 40 : int.MaxValue), 0);
+                    }
                 }
                 _previewOpen = false;
             }, TaskScheduler.Default);
         }
     }
 }
+

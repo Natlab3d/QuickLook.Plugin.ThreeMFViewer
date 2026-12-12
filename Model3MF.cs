@@ -1,3 +1,4 @@
+﻿// QuickLook.Plugin.ThreeMFViewer - GPLv3, see LICENSE.txt. Copyright (C) 2026 Natlab3d.
 // Bambu-aware 3MF scene loader: joins standard 3MF geometry with
 // Bambu Studio's private color metadata (extruder -> filament colour).
 // Large meshes are stream-parsed and spatially simplified for preview when needed.
@@ -108,7 +109,11 @@ namespace QuickLook.Plugin.ThreeMFViewer
 
     internal class ThreeMFScene
     {
-        private const int MaxTrisPerFile = 1_500_000;  // rendered triangles cap per mesh file
+        private const int MaxRenderedTriangles = 4_000_000; // across every placed part
+        private const int MinTrisPerMesh = 20_000;           // floor, so small parts stay intact
+        private const int MaxParsedTriangles = 20_000_000;   // hard stop while reading
+        private const long MaxParsedVertices = 20_000_000;
+        private const int MaxModelFiles = 200;               // external 3dmodel files
         private const long MaxMetadataBytes = 16L * 1024 * 1024;
         private const long MaxModelBytes = 512L * 1024 * 1024;
         private const long MaxImageBytes = 20L * 1024 * 1024;
@@ -116,6 +121,9 @@ namespace QuickLook.Plugin.ThreeMFViewer
         public LoadProgress Progress = new LoadProgress();
         public List<ScenePart> Parts = new List<ScenePart>();
         public int PartCount;
+        public long ParsedTriangles;
+        public long ParsedVertices;
+        internal readonly List<Placement> Pending = new List<Placement>();
         public string[] FilamentColours = Array.Empty<string>();
         public byte[] EmbeddedThumbnail;
         public int[] PlateNumbers = Array.Empty<int>();
@@ -124,6 +132,7 @@ namespace QuickLook.Plugin.ThreeMFViewer
         public readonly Dictionary<int, int> PartCountByPlate = new Dictionary<int, int>();
         public string Title, Designer;
         public bool Simplified;
+        public long RenderedTriangles;          // triangles actually placed, after the budget
         public readonly List<string> DebugLog = new List<string>();
         public Point3D Center = new Point3D();   // bounding centre after layout
         public double Radius = 1;                // bounding radius after layout
@@ -162,6 +171,10 @@ namespace QuickLook.Plugin.ThreeMFViewer
                     token.ThrowIfCancellationRequested();
                     AddObject(model, cache, zip, item.ObjId, item.Mat, scene, token);
                 }
+
+                // Reduction needs the whole file: the budget is split across every
+                // placed instance, not applied per mesh on first use.
+                BuildParts(scene, token);
 
                 LayoutClusters(scene);
 
@@ -573,7 +586,12 @@ namespace QuickLook.Plugin.ThreeMFViewer
                     }
 
                     if (!cache.TryGetValue(comp.Path, out var fileMeshes))
+                    {
+                        if (cache.Count >= MaxModelFiles)
+                            throw new InvalidDataException(
+                                "This file references too many model parts to preview.");
                         cache[comp.Path] = fileMeshes = LoadMeshFile(zip, comp.Path, scene, token);
+                    }
 
                     scene.DebugLog.Add($"comp path={comp.Path} localId={comp.ObjectId} fileMeshes=[{(string.Join(",", fileMeshes.Keys))}] found={fileMeshes.ContainsKey(comp.ObjectId)}");
 
@@ -587,48 +605,155 @@ namespace QuickLook.Plugin.ThreeMFViewer
             }
         }
 
+        // Geometry is only recorded here. Reduction needs the whole file so the
+        // budget can be split across every placed instance; see BuildParts.
         private static void AddMeshSet(ThreeMFScene scene, MeshSet meshSet, Matrix3D transform, int fallbackFilament, int plate, CancellationToken token)
         {
             if (meshSet == null)
                 return;
 
-            if (!meshSet.Prepared)
+            scene.Pending.Add(new Placement
             {
-                meshSet.DropLookup();
-                scene.Progress.Phase = "Simplifying and shading";
-                ReduceMeshSet(meshSet, MaxTrisPerFile, scene, token);
+                Set = meshSet,
+                Transform = transform,
+                Filament = fallbackFilament,
+                Plate = plate,
+            });
+        }
+
+        internal sealed class Placement
+        {
+            public MeshSet Set;
+            public Matrix3D Transform;
+            public int Filament;
+            public int Plate;
+        }
+
+        private static long TriangleCount(MeshSet meshSet)
+        {
+            long n = 0;
+            foreach (var buffer in meshSet.Buffers.Values)
+                n += buffer.TriangleIndices.Count / 3;
+            return n;
+        }
+
+        // One budget for the whole preview, split in proportion to how much each
+        // mesh contributes after instancing: a 1.5 M mesh placed 20 times costs
+        // 30 M rendered triangles even though it shares one buffer.
+        private static void BuildParts(ThreeMFScene scene, CancellationToken token)
+        {
+            scene.Progress.Phase = "Simplifying and shading";
+
+            var cost = new Dictionary<MeshSet, long>();
+            var instances = new Dictionary<MeshSet, int>();
+            foreach (var placement in scene.Pending)
+            {
+                var set = placement.Set;
+                if (!cost.ContainsKey(set))
+                {
+                    cost[set] = TriangleCount(set);
+                    instances[set] = 0;
+                }
+                instances[set]++;
+            }
+
+            long total = 0;
+            foreach (var set in cost.Keys) total += cost[set] * instances[set];
+
+            // First pass: proportional share per mesh, with a floor so small parts
+            // are not crushed. Then, if the floors alone would blow the budget,
+            // scale every share down: the total must win over the floor.
+            var wanted = new Dictionary<MeshSet, long>();
+            long target = 0;
+            foreach (var set in cost.Keys)
+            {
+                var rendered = cost[set] * instances[set];
+                var share = total > MaxRenderedTriangles && total > 0
+                    ? (long)(MaxRenderedTriangles * (double)rendered / total)
+                    : long.MaxValue;
+                var bound = share == long.MaxValue
+                    ? long.MaxValue
+                    : Math.Max(MinTrisPerMesh, Math.Min(int.MaxValue, share));
+                wanted[set] = bound;
+                if (bound != long.MaxValue) target += bound;
+            }
+
+            if (target > MaxRenderedTriangles)
+            {
+                foreach (var set in wanted.Keys.ToList())
+                {
+                    var bound = wanted[set];
+                    if (bound == long.MaxValue) continue;
+                    wanted[set] = Math.Max(1, (long)((double)bound * MaxRenderedTriangles / target));
+                }
+            }
+
+            foreach (var set in cost.Keys)
+            {
                 token.ThrowIfCancellationRequested();
+                var bound = wanted[set];
+                var limit = bound == long.MaxValue
+                    ? int.MaxValue
+                    : (int)Math.Max(1, Math.Min(int.MaxValue, bound / Math.Max(1, instances[set])));
+
+                set.DropLookup();
+                ReduceMeshSet(set, limit, scene, token);
+                token.ThrowIfCancellationRequested();
+
                 var parallel = new ParallelOptions { CancellationToken = token };
-                Parallel.ForEach(meshSet.Buffers.Values.ToList(), parallel, AddCreaseAwareNormals);
-                foreach (var pair in meshSet.Buffers)
+                Parallel.ForEach(set.Buffers.Values.ToList(), parallel, AddCreaseAwareNormals);
+                foreach (var pair in set.Buffers)
                 {
                     var mesh = pair.Value.ToMesh();
                     if (mesh.CanFreeze) mesh.Freeze();
-                    meshSet.ByFilament[pair.Key] = mesh;
+                    set.ByFilament[pair.Key] = mesh;
                 }
-                meshSet.Buffers.Clear();
-                meshSet.Prepared = true;
+                set.Buffers.Clear();
+                set.Prepared = true;
             }
-            var added = false;
-            foreach (var pair in meshSet.ByFilament)
+
+            foreach (var placement in scene.Pending)
             {
-                var mesh = pair.Value;
-                if (mesh.Positions.Count == 0 || mesh.TriangleIndices.Count == 0)
-                    continue;
-                scene.Parts.Add(new ScenePart
+                var added = false;
+                foreach (var pair in placement.Set.ByFilament)
                 {
-                    Mesh = mesh,
-                    Transform = transform,
-                    Filament = pair.Key > 0 ? pair.Key : fallbackFilament,
-                    Plate = plate,
-                });
-                added = true;
+                    var mesh = pair.Value;
+                    if (mesh.Positions.Count == 0 || mesh.TriangleIndices.Count == 0)
+                        continue;
+                    scene.Parts.Add(new ScenePart
+                    {
+                        Mesh = mesh,
+                        Transform = placement.Transform,
+                        Filament = pair.Key > 0 ? pair.Key : placement.Filament,
+                        Plate = placement.Plate,
+                    });
+                    scene.RenderedTriangles += mesh.TriangleIndices.Count / 3;
+                    added = true;
+                }
+                if (added)
+                {
+                    scene.PartCount++;
+                    scene.PartCountByPlate[placement.Plate] =
+                        (scene.PartCountByPlate.TryGetValue(placement.Plate, out var onPlate) ? onPlate : 0) + 1;
+                }
             }
-            if (added)
-            {
-                scene.PartCount++;
-                scene.PartCountByPlate[plate] = (scene.PartCountByPlate.TryGetValue(plate, out var onPlate) ? onPlate : 0) + 1;
-            }
+
+            scene.Pending.Clear();
+        }
+
+        internal void CountTriangle()
+        {
+            Progress.Triangles++;
+            if (++ParsedTriangles > MaxParsedTriangles)
+                throw new InvalidDataException(
+                    "This file is too large to preview (over 20 million triangles).");
+        }
+
+        internal void CountVertex()
+        {
+            if (++ParsedVertices > MaxParsedVertices)
+                throw new InvalidDataException(
+                    "This file is too large to preview (over 20 million vertices).");
         }
 
         private struct GridKey : IEquatable<GridKey>
@@ -794,6 +919,7 @@ namespace QuickLook.Plugin.ThreeMFViewer
                             break;
 
                         case "vertex" when meshSet != null:
+                            scene.CountVertex();
                             positions.Add(new Point3D(
                                 Double(reader.GetAttribute("x")),
                                 Double(reader.GetAttribute("y")),
@@ -801,7 +927,7 @@ namespace QuickLook.Plugin.ThreeMFViewer
                             break;
 
                         case "triangle" when meshSet != null:
-                            scene.Progress.Triangles++;
+                            scene.CountTriangle();
                             AddTriangle(meshSet, positions,
                                 (int)Double(reader.GetAttribute("v1")),
                                 (int)Double(reader.GetAttribute("v2")),
@@ -982,10 +1108,11 @@ namespace QuickLook.Plugin.ThreeMFViewer
                                 reader.MoveToElement();
                             }
                             positions.Add(new Point3D(x, y, z));
+                            scene.CountVertex();
                             break;
 
                         case "triangle":
-                            scene.Progress.Triangles++;
+                            scene.CountTriangle();
                             // One sweep of the attribute list: GetAttribute only
                             // matches unqualified names, and a per-attribute fallback
                             // scan costs more than the whole geometry pass.
@@ -1275,7 +1402,13 @@ namespace QuickLook.Plugin.ThreeMFViewer
         }
 
         private static double Double(string s)
-            => s != null && double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var d) ? d : 0;
+        {
+            // NaN and Infinity parse happily and then poison the geometry and the
+            // camera fit, which looks like a blank preview with no error.
+            if (s == null || !double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var d))
+                return 0;
+            return double.IsNaN(d) || double.IsInfinity(d) ? 0 : d;
+        }
 
         // 3MF matrix = "m00 m01 m02 m10 m11 m12 m20 m21 m22 tx ty tz" (row-major 3x4)
         private static Matrix3D ParseMatrix(string s)
@@ -1285,6 +1418,9 @@ namespace QuickLook.Plugin.ThreeMFViewer
                 var v = s.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries)
                          .Select(t => double.Parse(t, CultureInfo.InvariantCulture)).ToArray();
                 if (v.Length < 12) return Matrix3D.Identity;
+                foreach (var value in v)
+                    if (double.IsNaN(value) || double.IsInfinity(value))
+                        return Matrix3D.Identity;
                 return new Matrix3D(v[0], v[1], v[2], 0, v[3], v[4], v[5], 0, v[6], v[7], v[8], 0, v[9], v[10], v[11], 1);
             }
             catch { return Matrix3D.Identity; }
@@ -1389,9 +1525,15 @@ namespace QuickLook.Plugin.ThreeMFViewer
 
             public override int Read(byte[] buffer, int offset, int count)
             {
+                if (count == 0) return 0;
                 var remaining = _limit - _read;
                 if (remaining <= 0)
+                {
+                    // Sitting exactly at the cap is EOF, not a bomb: only complain
+                    // when the entry still has data beyond the limit.
+                    if (_inner.Read(buffer, offset, 1) == 0) return 0;
                     throw new InvalidDataException("ZIP entry exceeds the safe size limit.");
+                }
                 var read = _inner.Read(buffer, offset, (int)Math.Min(count, remaining));
                 _read += read;
                 return read;
@@ -1400,7 +1542,11 @@ namespace QuickLook.Plugin.ThreeMFViewer
             public override int ReadByte()
             {
                 if (_read >= _limit)
+                {
+                    var probe = _inner.ReadByte();
+                    if (probe < 0) return -1;
                     throw new InvalidDataException("ZIP entry exceeds the safe size limit.");
+                }
                 var b = _inner.ReadByte();
                 if (b >= 0) _read++;
                 return b;
@@ -1429,3 +1575,4 @@ namespace QuickLook.Plugin.ThreeMFViewer
         }
     }
 }
+
