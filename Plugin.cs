@@ -74,7 +74,7 @@ namespace QuickLook.Plugin.ThreeMFViewer
                     }
                     catch { /* keep going */ }
 
-                    File.AppendAllText(file, DateTime.Now.ToString("HH:mm:ss.fff") + "  " + msg + Environment.NewLine);
+                    File.AppendAllText(file, DateTime.Now.ToString("HH:mm:ss.fff") + "  " + Scrub(msg, null) + Environment.NewLine);
                     _trapLines++;
                 }
             }
@@ -344,7 +344,7 @@ namespace QuickLook.Plugin.ThreeMFViewer
                         context.ViewerContent = new TextBlock
                         {
                             Margin = new Thickness(16),
-                            Text = "3MF preview failed:\n" + error.Message,
+                            Text = "3MF preview failed:\n" + Scrub(error.Message, path),
                         };
                         context.IsBusy = false;
                         return;
@@ -774,7 +774,7 @@ namespace QuickLook.Plugin.ThreeMFViewer
                 context.ViewerContent = new TextBlock
                 {
                     Margin = new Thickness(16),
-                    Text = "3MF preview failed:\n" + e.Message,
+                    Text = "3MF preview failed:\n" + Scrub(e.Message, path),
                 };
                 context.Title = Path.GetFileName(path);
             }
