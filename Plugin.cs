@@ -306,7 +306,7 @@ namespace QuickLook.Plugin.ThreeMFViewer
                 VerticalAlignment = VerticalAlignment.Center,
                 TextAlignment = TextAlignment.Center,
                 FontSize = 16,
-                Text = "Loadingâ€¦",
+                Text = "Loading…",
             };
             var timer = new System.Windows.Threading.DispatcherTimer(
                 System.Windows.Threading.DispatcherPriority.Background, dispatcher)
@@ -316,10 +316,10 @@ namespace QuickLook.Plugin.ThreeMFViewer
                 if (generation != Volatile.Read(ref _viewGeneration)) { timer.Stop(); return; }
                 var n = progress.Triangles;
                 loading.Text = n > 0
-                    ? $"Loadingâ€¦ {n:N0} triangles read\n{progress.Phase}"
-                    : $"Loadingâ€¦ {progress.Phase}";
+                    ? $"Loading… {n:N0} triangles read\n{progress.Phase}"
+                    : $"Loading… {progress.Phase}";
                 // The busy indicator may cover the view, so show the count in the title too.
-                context.Title = Path.GetFileName(path) + (n > 0 ? $"   â€”   loading {n:N0} triangles" : "   â€”   loadingâ€¦");
+                context.Title = Path.GetFileName(path) + (n > 0 ? $"   —   loading {n:N0} triangles" : "   —   loading…");
             };
             dispatcher.BeginInvoke(new Action(() =>
             {
@@ -481,13 +481,13 @@ namespace QuickLook.Plugin.ThreeMFViewer
                         var text = parts == 1 ? "1 part" : $"{parts} parts";
                         if (plate > 0)
                         {
-                            text += $" Â· plate {plate}";
+                            text += $" · plate {plate}";
                             if (scene.PlateNames.TryGetValue(plate, out var plateName))
-                                text += " Â· " + plateName;
+                                text += " · " + plateName;
                         }
                         else if (scene.PlateNumbers.Length > 1)
                         {
-                            text += $" Â· {scene.PlateNumbers.Length} plates";
+                            text += $" · {scene.PlateNumbers.Length} plates";
                         }
                         if (scene.Simplified)
                             text += "   (simplified for preview)";
