@@ -8,7 +8,7 @@ This is a plugin for [QuickLook](https://github.com/QL-Win/QuickLook), the free 
 
 ## What it shows
 
-- The model in the colours stored in the file: Bambu Studio filament colours (including painted regions), standard 3MF colour groups, or PrusaSlicer's project config
+- The model in the colours stored in the file: Bambu Studio filament colours (including painted regions), standard 3MF colour groups, or PrusaSlicer's project config. Standard colours kept inside separate model files are not read yet; those parts show in grey
 - Rotate, pan and zoom with the mouse (see Controls below)
 - If the file has a preview picture, a button switches between the picture and the 3D model
 - For files with several plates, buttons (or the 1-9 keys) switch between them, using the plate numbers and names saved by the slicer
@@ -17,7 +17,7 @@ This is a plugin for [QuickLook](https://github.com/QL-Win/QuickLook), the free 
 
 ## Large files
 
-Very detailed models are simplified a little so they open quickly, and the info line says "simplified for preview". Geometry is read straight from the package as it streams past, so a model stored inside the file is never parsed into a second full copy. A 46 MB file with its mesh inside opened in about 1.4 seconds on the author's PC and peaked around 650 MB; a very heavy file can still use around 1 GB while the preview is open. After you close it, the plugin trims QuickLook's memory back towards its normal size; the preview's graphics memory is fully released the next time you preview something.
+Very detailed models are simplified a little so they open quickly, and the info line says "simplified for preview". The preview draws at most 4 million triangles across all parts of the file (a model that is placed many times shares that budget), and a file with more than 20 million triangles is refused with a "too large to preview" message instead of risking QuickLook's memory. Geometry is read straight from the package as it streams past, so a model stored inside the file is never parsed into a second full copy. A 46 MB file with its mesh inside opened in about 1.4 seconds on the author's PC and peaked around 650 MB; a very heavy file (around 4 million triangles) can still use around 1 GB while the preview is open. After you close it, the plugin trims QuickLook's memory back towards its normal size; the preview's graphics memory is fully released the next time you preview something.
 
 ## Install
 
@@ -51,7 +51,3 @@ plugin SDK, Copyright (C) 2017 Paddy Xu, also GPLv3; its original headers are ke
 ## If something goes wrong
 
 The plugin keeps a small log of what it did in `%TEMP%\QuickLook.ThreeMFViewer.trap.log` (paste that into the Explorer address bar to open the folder). It records the file type and size, the steps taken and any errors, but not the path of the file you opened. If a preview fails, attach this file to an issue and it will show what happened.
-
-## Licence
-
-See `LICENSE.txt` for this plugin's licence. `QuickLook.Common` includes its own licence file.
